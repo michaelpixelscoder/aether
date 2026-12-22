@@ -4,20 +4,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use aether_voxels::{
-    MacroAtlasRegion, greedy_mesh, normalized_quad_uvs, partition_quads_by_normal_axis,
-    tile_quads_with_macro_atlas,
+use aether_voxels::surface::{
+    GrainAxis, SurfaceMaterial, WOOD, board_surfaces, border_material, brass_material,
 };
 use bevy::{
     app::AppExit,
-    asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor},
-    mesh::Indices,
     prelude::*,
-    render::{
-        render_resource::PrimitiveTopology,
-        view::screenshot::{Screenshot, ScreenshotCaptured},
-    },
+    render::view::screenshot::{Screenshot, ScreenshotCaptured},
     window::{PresentMode, WindowResolution},
 };
 use image::{ImageBuffer, RgbImage};
@@ -25,53 +19,6 @@ use image::{ImageBuffer, RgbImage};
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 600;
 const WARMUP_FRAMES: u32 = 30;
-
-const WOODEN_PLANK_5X5_ATLAS: [MacroAtlasRegion; 11] = [
-    MacroAtlasRegion {
-        origin: [0, 0],
-        size: [1, 1],
-    },
-    MacroAtlasRegion {
-        origin: [1, 0],
-        size: [3, 1],
-    },
-    MacroAtlasRegion {
-        origin: [4, 0],
-        size: [1, 1],
-    },
-    MacroAtlasRegion {
-        origin: [0, 1],
-        size: [4, 1],
-    },
-    MacroAtlasRegion {
-        origin: [4, 1],
-        size: [1, 1],
-    },
-    MacroAtlasRegion {
-        origin: [0, 2],
-        size: [2, 1],
-    },
-    MacroAtlasRegion {
-        origin: [2, 2],
-        size: [2, 1],
-    },
-    MacroAtlasRegion {
-        origin: [4, 2],
-        size: [1, 1],
-    },
-    MacroAtlasRegion {
-        origin: [0, 3],
-        size: [5, 2],
-    },
-    MacroAtlasRegion {
-        origin: [0, 3],
-        size: [5, 1],
-    },
-    MacroAtlasRegion {
-        origin: [0, 4],
-        size: [5, 1],
-    },
-];
 
 fn main() {
     let arguments = gallery_arguments();
@@ -106,6 +53,10 @@ fn main() {
                 }),
         )
         .add_systems(Startup, setup)
+        .add_systems(
+            PostUpdate,
+            aether_voxels::filtering::filter_voxel_textures.after(bevy::asset::AssetEventSystems),
+        )
         .add_systems(Update, gallery_tick)
         .run();
 }
@@ -121,10 +72,10 @@ struct GalleryArguments {
 fn gallery_arguments() -> GalleryArguments {
     let mut arguments = env::args().skip(1);
     let mut output = PathBuf::from("target/voxel-render-gallery");
-    let mut texture = "voxel_materials/wooden_plank/textures/base_color.png".to_owned();
-    let mut height = "voxel_materials/wooden_plank/textures/height.png".to_owned();
-    let mut normal = "voxel_materials/wooden_plank/textures/normal.png".to_owned();
-    let mut orm = "voxel_materials/wooden_plank/textures/orm.png".to_owned();
+    let mut texture = "voxel_materials/wooden_plank/textures/walnut/base_color.png".to_owned();
+    let mut height = "voxel_materials/wooden_plank/textures/walnut/height.png".to_owned();
+    let mut normal = "voxel_materials/wooden_plank/textures/walnut/normal.png".to_owned();
+    let mut orm = "voxel_materials/wooden_plank/textures/walnut/orm.png".to_owned();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--output" => {
@@ -155,7 +106,7 @@ fn gallery_arguments() -> GalleryArguments {
 struct Fixture {
     slug: &'static str,
     title: &'static str,
-    blocks: HashMap<IVec3, ()>,
+    blocks: HashMap<IVec3, GrainAxis>,
     body_transform: Transform,
 }
 
@@ -168,7 +119,7 @@ impl Fixture {
         Self {
             slug,
             title,
-            blocks: cells.into_iter().map(|cell| (cell, ())).collect(),
+            blocks: cells.into_iter().map(|cell| (cell, GrainAxis::X)).collect(),
             body_transform: Transform::IDENTITY,
         }
     }
@@ -243,6 +194,8 @@ impl GalleryState {
 struct GalleryAssets {
     wooden_plank: Handle<StandardMaterial>,
     wooden_end_grain: Handle<StandardMaterial>,
+    pins: Handle<StandardMaterial>,
+    borders: Handle<StandardMaterial>,
     textures: Vec<Handle<Image>>,
 }
 
@@ -296,7 +249,7 @@ fn setup(
     let wooden_plank = materials.add(StandardMaterial {
         base_color_texture: Some(wooden_plank_texture.clone()),
         depth_map: Some(height_texture.clone()),
-        parallax_depth_scale: 0.025,
+        parallax_depth_scale: 0.004,
         normal_map_texture: Some(normal_texture.clone()),
         metallic_roughness_texture: Some(orm_texture.clone()),
         occlusion_texture: Some(orm_texture.clone()),
@@ -319,12 +272,14 @@ fn setup(
         base_color_texture: Some(end_grain_texture.clone()),
         perceptual_roughness: 0.68,
         reflectance: 0.32,
-        unlit: true,
+        base_color: Color::srgb(1.0, 0.87, 0.76),
         ..default()
     });
     commands.insert_resource(GalleryAssets {
         wooden_plank,
         wooden_end_grain,
+        pins: materials.add(brass_material()),
+        borders: materials.add(border_material()),
         textures: vec![
             wooden_plank_texture,
             end_grain_texture,
@@ -346,7 +301,7 @@ fn setup(
             shadows_enabled: false,
             ..default()
         },
-        Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.85, -0.65, 0.0)),
+        Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.98, 0.45, 0.0)),
     ));
     commands.spawn((
         Mesh3d(meshes.add(Plane3d::default().mesh().size(80.0, 80.0))),
@@ -394,53 +349,32 @@ fn gallery_tick(
             commands.entity(entity).despawn();
         }
         let fixture = gallery.fixtures[gallery.index].clone();
-        let voxel_meshes = greedy_mesh(&fixture.blocks, |_| true)
-            .into_iter()
-            .flat_map(|mesh| {
-                let (mut end_grain, long_grain) = partition_quads_by_normal_axis(&mesh, 0);
-                end_grain.uvs = normalized_quad_uvs(&end_grain.surface_coordinates);
-                [
-                    (end_grain, true),
-                    (
-                        tile_quads_with_macro_atlas(
-                            &long_grain,
-                            [5, 5],
-                            [1280, 1280],
-                            &WOODEN_PLANK_5X5_ATLAS,
-                        ),
-                        false,
-                    ),
-                ]
-            })
-            .filter(|(mesh, _)| !mesh.positions.is_empty())
-            .collect::<Vec<_>>();
-        gallery.current_vertices = voxel_meshes
+        let blocks = fixture
+            .blocks
             .iter()
-            .map(|(mesh, _)| mesh.positions.len())
-            .sum();
-        gallery.current_indices = voxel_meshes
-            .iter()
-            .map(|(mesh, _)| mesh.indices.len())
-            .sum();
-        for (voxel_mesh, is_end_grain) in voxel_meshes {
-            let mut mesh = Mesh::new(
-                PrimitiveTopology::TriangleList,
-                RenderAssetUsages::default(),
-            );
-            let uvs = voxel_mesh.uvs;
-            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, voxel_mesh.positions);
-            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, voxel_mesh.normals);
-            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-            mesh.insert_indices(Indices::U32(voxel_mesh.indices));
-            mesh.generate_tangents()
-                .expect("voxel mesh must support tangent generation for normal mapping");
+            .map(|(&cell, &axis)| (cell, SurfaceMaterial { kind: (), axis }))
+            .collect();
+        let wood = board_surfaces(&blocks, (), WOOD);
+        gallery.current_vertices = 0;
+        gallery.current_indices = 0;
+        for (batch, material, tangents) in [
+            (wood.grain, gallery_assets.wooden_plank.clone(), true),
+            (wood.cuts, gallery_assets.wooden_end_grain.clone(), false),
+            (wood.pins, gallery_assets.pins.clone(), false),
+            (wood.borders, gallery_assets.borders.clone(), false),
+        ] {
+            if batch.positions.is_empty() {
+                continue;
+            }
+            gallery.current_vertices += batch.positions.len();
+            gallery.current_indices += batch.indices.len();
+            let mut mesh = batch.into_mesh();
+            if tangents {
+                mesh.generate_tangents().expect("board tangents");
+            }
             commands.spawn((
                 Mesh3d(meshes.add(mesh)),
-                MeshMaterial3d(if is_end_grain {
-                    gallery_assets.wooden_end_grain.clone()
-                } else {
-                    gallery_assets.wooden_plank.clone()
-                }),
+                MeshMaterial3d(material),
                 fixture.body_transform,
                 FixtureScene,
             ));
@@ -632,24 +566,27 @@ fn fixtures() -> Vec<Fixture> {
         (0..6).flat_map(|x| (0..3).map(move |y| IVec3::new(x, y, 0))),
     )
     .transformed(Vec3::new(-4.0, 0.0, 3.0), Quat::from_rotation_y(0.65));
-    let mut boat_cells = Vec::new();
-    for x in 1..=10 {
-        for z in -2..=2 {
-            boat_cells.push(IVec3::new(x, 0, z));
+    let mut axes = Fixture::new(
+        "mixed-axes",
+        "Beam, upright and cross member",
+        (0..5)
+            .map(|x| IVec3::new(x, 0, 0))
+            .chain((1..5).map(|y| IVec3::new(0, y, 0)))
+            .chain((1..5).map(|z| IVec3::new(4, 0, z))),
+    );
+    for (cell, axis) in &mut axes.blocks {
+        if cell.y > 0 {
+            *axis = GrainAxis::Y;
+        } else if cell.z != 0 {
+            *axis = GrainAxis::Z;
         }
-        boat_cells.extend([IVec3::new(x, 1, -3), IVec3::new(x, 1, 3)]);
     }
-    for z in -1..=1 {
-        boat_cells.extend([
-            IVec3::new(0, 1, z),
-            IVec3::new(11, 1, z),
-            IVec3::new(0, 2, z),
-        ]);
-    }
-    for x in [1, 2, 9, 10] {
-        boat_cells.extend([IVec3::new(x, 2, -3), IVec3::new(x, 2, 3)]);
-    }
-    let boat = Fixture::new("starter-boat", "Simple all-wood starter boat", boat_cells);
+    let boat = Fixture {
+        slug: "starter-boat",
+        title: "Simple all-wood starter boat",
+        blocks: aether_voxels::fixtures::wooden_hull(),
+        body_transform: Transform::IDENTITY,
+    };
 
     vec![
         single,
@@ -660,6 +597,7 @@ fn fixtures() -> Vec<Fixture> {
         chunk_seam,
         hull,
         transformed,
+        axes,
         boat,
     ]
 }

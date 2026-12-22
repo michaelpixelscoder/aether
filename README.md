@@ -83,7 +83,34 @@ Runner controls: Left/Right Arrow or A/D changes lane and Space jumps. While air
 
 The browser build is a single-page host. `lobby_web` contains the shared Bevy engine and all game plugins; `web/lobby-loader.js` preloads and instantiates that engine while the lobby is visible, then selects one game plugin on click without reloading the document. Game URLs are updated with the History API, and `web/games.json` declares each game's plugin dependency and assets. The generated route aliases allow direct refreshes of `/game/<name>/` to return to the same shell.
 
-Shipwright controls: click an exposed voxel face to add the selected material, Shift-click to remove, drag to orbit, scroll to zoom, use 1–5 to select wooden plank/stone/grass/iron/glass, and Ctrl/Cmd+Z to undo.
+### Shipwright controls
+
+Shipwright opens on Cloudrunner, a fully editable skyship. Press **H** for
+an unobstructed view. **New** starts from a single block and resets the camera.
+
+Click an exposed face to add the selected block. The new voxel copies the
+clicked voxel’s local axis, even across materials. Hold **R** and click to
+cycle that voxel through X, Y and Z. **Shift-click** removes it. Undo with
+**Ctrl+Z** and redo with **Ctrl+Shift+Z**. Drag to orbit, Shift-drag to pan
+and scroll to zoom.
+
+| Key | Material | Key | Material |
+| --- | --- | --- | --- |
+| 1 | Wooden plank | 7 | Stone wall |
+| 2 | Natural stone | 8 | Brick wall |
+| 3 | Grass | 9 | Tree trunk |
+| 4 | Iron | 0 | Branch |
+| 5 | Glass | - | Reinforced wood |
+| 6 | Dirt | = | Reinforced stone wall |
+| C | Navy canvas | G | Brass |
+| V | Aether crystal | L | Lantern |
+| T | Rope | | |
+
+Press **M** to compare the 2×2 and 3×3 trunk cuts, grass over dirt, iron
+and the other material samples. Press **M** again to return to the ship. Press
+**B** to inspect axes and borders or **H** to hide the editor panels. See
+[Connected voxel surfaces](design/voxel-shading/connected-surfaces.md) for
+the legend, material rules and authoring workflow.
 
 Generate the deterministic voxel-shading review gallery with:
 
@@ -95,9 +122,14 @@ The command renders every predefined construction and writes labeled PNGs, a con
 
 ## PBR texture authoring
 
+Rebuild the current walnut maps from the checked-in albedo with
+`cargo run -p aether_voxel_render_tests --example wood_maps`. Run from
+the workspace root, then rebuild the web bundle. The gallery and Shipwright
+both use the files in `assets/voxel_materials/wooden_plank/textures/walnut/`.
+
 The optional project-local ComfyUI toolchain is pinned and documented in
 [`tools/comfyui`](tools/comfyui/README.md). Install it, start its API, and rebuild
-the wooden-plank material with:
+the legacy decorated atlas and shared end grain with:
 
 ```sh
 tools/comfyui/setup.sh

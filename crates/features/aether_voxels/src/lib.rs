@@ -1,3 +1,6 @@
+pub mod filtering;
+pub mod fixtures;
+pub mod surface;
 use std::{collections::HashMap, hash::Hash};
 
 use bevy::prelude::*;
@@ -527,9 +530,22 @@ pub fn greedy_mesh<T>(
 where
     T: Copy + Eq + Hash,
 {
+    greedy_mesh_filtered(blocks, is_opaque, |_| true)
+}
+
+/// Materials handled by another surface builder can still occlude their
+/// neighbors without allocating discarded greedy geometry.
+pub fn greedy_mesh_filtered<T>(
+    blocks: &HashMap<IVec3, T>,
+    is_opaque: impl Fn(T) -> bool,
+    emit: impl Fn(T) -> bool,
+) -> Vec<VoxelMesh<T>>
+where
+    T: Copy + Eq + Hash,
+{
     let mut faces = HashMap::new();
     for (&cell, &material) in blocks {
-        if !is_opaque(material) {
+        if !emit(material) || !is_opaque(material) {
             continue;
         }
         for axis in 0..3 {

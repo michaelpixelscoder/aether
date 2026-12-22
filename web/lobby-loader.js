@@ -104,7 +104,7 @@ async function selectGame(id, updateUrl) {
   gameHelp.textContent = game.id === "runner"
     ? "Arrow keys or A/D steer · Space jump and glide · Hold F or E to swing"
     : game.id === "shipwright"
-      ? "Click faces to build · Shift-click to remove · Drag to orbit"
+      ? "Click to build · R + click to rotate · Shift-click to remove · M for samples"
       : "WASD move · Space/Shift vertical · Hold left mouse to look";
   canvas.classList.add("is-visible");
   document.body.classList.add("game-active");
