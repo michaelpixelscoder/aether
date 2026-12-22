@@ -1,5 +1,6 @@
 //! Ship fittings use the same body-local grid and occlusion as the hull.
 use super::{Block, BlockKind::*, SurfaceBatch};
+use aether_voxels::detail::Detail;
 use bevy::prelude::*;
 use std::collections::HashMap;
 type Body = HashMap<IVec3, Block>;
@@ -8,7 +9,9 @@ pub(super) fn build(body: &Body, maps: &Maps) -> Vec<(SurfaceBatch, StandardMate
     let mut out = Vec::new();
     let mut glow = SurfaceBatch::default();
     let mut frames = SurfaceBatch::default();
-    for kind in [Canvas, Crystal, Brass, Lantern, Rope] {
+    for kind in [
+        Canvas, Crystal, Brass, Lantern, Rope, Water, Foam, Plaster, Flower,
+    ] {
         let mut batch = SurfaceBatch::default();
         for (&p, b) in body {
             if b.kind != kind {
@@ -61,6 +64,9 @@ pub(super) fn build(body: &Body, maps: &Maps) -> Vec<(SurfaceBatch, StandardMate
                     let f = value * [1., 0.72, 0.47, 0.30][occlusion];
                     batch.colors[end - 4 + i] = [f, f, f, 1.];
                 }
+                if matches!(kind, Water | Foam | Plaster | Flower) {
+                    continue;
+                }
                 // Narrow hems and glints keep the silhouette readable at ship scale.
                 for (corner, along, inward) in
                     [(IVec3::ZERO, u, v), (u, v, -u), (u + v, -u, -v), (v, -v, u)]
@@ -103,6 +109,18 @@ pub(super) fn build(body: &Body, maps: &Maps) -> Vec<(SurfaceBatch, StandardMate
         }
         let mut mat = StandardMaterial {
             base_color: kind.color(),
+            base_color_texture: Some(match kind {
+                Canvas => maps.cloth.clone(),
+                Brass => maps.get(Detail::Brass),
+                Crystal => maps.get(Detail::Crystal),
+                Lantern => maps.get(Detail::Lantern),
+                Rope => maps.get(Detail::Rope),
+                Water => maps.get(Detail::Water),
+                Foam => maps.get(Detail::Foam),
+                Plaster => maps.get(Detail::Plaster),
+                Flower => maps.get(Detail::Flower),
+                _ => unreachable!(),
+            }),
             perceptual_roughness: 0.87,
             ..default()
         };
@@ -113,14 +131,16 @@ pub(super) fn build(body: &Body, maps: &Maps) -> Vec<(SurfaceBatch, StandardMate
             }
             Canvas => {
                 mat.base_color = Color::srgb(0.065, 0.125, 0.285);
-                mat.base_color_texture = Some(maps.cloth.clone());
                 mat.emissive = LinearRgba::new(0.002, 0.005, 0.021, 1.);
             }
             Crystal => {
                 mat.base_color = Color::WHITE;
                 mat.unlit = true;
             }
-            Lantern => mat.emissive = LinearRgba::new(1.3, 0.36, 0.035, 1.),
+            Lantern => {
+                mat.emissive_texture = mat.base_color_texture.clone();
+                mat.emissive = LinearRgba::new(1.3, 0.36, 0.035, 1.);
+            }
             _ => {}
         }
         out.push((batch, mat));
@@ -140,6 +160,7 @@ pub(super) fn build(body: &Body, maps: &Maps) -> Vec<(SurfaceBatch, StandardMate
         out.push((
             frames,
             StandardMaterial {
+                base_color_texture: Some(maps.get(Detail::Brass)),
                 metallic: 0.35,
                 ..default()
             },
@@ -247,7 +268,9 @@ fn facets(batch: &mut SurfaceBatch, body: &Body, key: IVec3, u: IVec3, v: IVec3)
             batch.positions.push(p.to_array());
             batch.normals.push(normal.to_array());
             batch.colors.push([r + glint, g + glint, bv + glint, 1.]);
-            batch.uvs.push([0., 0.]);
+            batch
+                .uvs
+                .push([[0., 0.], [1., 0.], [1., 1.], [0., 1.]][tri[j]]);
         }
         batch.indices.extend([base, base + 1, base + 2]);
     }
@@ -255,11 +278,15 @@ fn facets(batch: &mut SurfaceBatch, body: &Body, key: IVec3, u: IVec3, v: IVec3)
 
 #[derive(Resource)]
 pub(super) struct Maps {
-    cloth: Handle<Image>,
+    pub(super) cloth: Handle<Image>,
+    details: HashMap<Detail, Handle<Image>>,
     halo: Handle<Image>,
 }
 
 impl Maps {
+    pub fn get(&self, detail: Detail) -> Handle<Image> {
+        self.details[&detail].clone()
+    }
     pub fn new(images: &mut Assets<Image>) -> Self {
         use bevy::asset::RenderAssetUsages;
         use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -295,6 +322,20 @@ impl Maps {
         });
         Self {
             cloth: images.add(cloth),
+            details: [
+                Detail::Brass,
+                Detail::Crystal,
+                Detail::Lantern,
+                Detail::Rope,
+                Detail::Water,
+                Detail::Foam,
+                Detail::Flower,
+                Detail::Foliage,
+                Detail::Plaster,
+            ]
+            .into_iter()
+            .map(|d| (d, images.add(d.image())))
+            .collect(),
             halo: images.add(halo),
         }
     }

@@ -82,6 +82,13 @@ impl SurfaceBatch {
         self.indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
     }
 
+    /// A clamped image must span the entire merged face. Voxel-unit UVs
+    /// would otherwise smear its last texel across every cell after the first.
+    pub fn clamped<T>(mut mesh: super::VoxelMesh<T>) -> Self {
+        mesh.uvs = super::normalized_quad_uvs(&mesh.surface_coordinates);
+        mesh.into()
+    }
+
     pub fn into_mesh(self) -> Mesh {
         use bevy::{
             asset::RenderAssetUsages, mesh::Indices, render::render_resource::PrimitiveTopology,
@@ -331,7 +338,7 @@ pub fn pin(batch: &mut SurfaceBatch, center: Vec3, u: Vec3, v: Vec3) {
             .positions
             .push((center + r * 0.073 + n * if i == 8 { 0.042 } else { 0.003 }).to_array());
         batch.normals.push((n + r * 0.85).normalize().to_array());
-        batch.uvs.push([0., 0.]);
+        batch.uvs.push([0.5 + 0.5 * r.dot(u), 0.5 + 0.5 * r.dot(v)]);
         batch.colors.push(if i == 8 {
             [1.; 4]
         } else {

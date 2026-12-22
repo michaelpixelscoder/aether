@@ -3,6 +3,7 @@
 use super::{BlockKind, Body, Selection, VoxelWorld};
 use super::{DebugState, OrbitCamera, SurfaceBatch, terrain::Tile};
 use Cell::*;
+use aether_voxels::detail::Detail;
 use bevy::prelude::*;
 
 const YAW: f32 = -0.74;
@@ -807,7 +808,10 @@ fn fringe(batch: &mut SurfaceBatch, p: IVec3, n: IVec3, u: IVec3, sun: f32) {
 #[derive(Default)]
 struct Layers {
     atlas: SurfaceBatch,
-    solid: SurfaceBatch,
+    plaster: SurfaceBatch,
+    flowers: SurfaceBatch,
+    fringe: SurfaceBatch,
+    foam: SurfaceBatch,
     water: SurfaceBatch,
     lights: SurfaceBatch,
     frames: SurfaceBatch,
@@ -826,8 +830,9 @@ impl Island {
     fn mesh(&self, world: &VoxelWorld, debug: DebugState, water: &super::water::Water) -> Layers {
         let mut layers = Layers::default();
         let frames = &mut layers.frames;
+        let caps = super::terrain::Caps::new(&world.blocks);
         for (index, &k) in self.cells.iter().enumerate() {
-            if k == Air {
+            if k == Air || (k == Plank && !debug.topology) {
                 continue;
             }
             let p = position(index);
@@ -854,21 +859,29 @@ impl Island {
                 let v = if n.y != 0 { IVec3::Z } else { IVec3::NEG_Y };
                 let u = v.cross(n);
                 let (tile, rgb) = match k {
-                    Rock => (None, stone(p)),
+                    // Divide by the atlas tile's mean linear RGB so the baked
+                    // course colors retain their brightness and cool shadows.
+                    Rock => {
+                        let [r, g, b] = stone(p);
+                        (Some(Tile::Rock), [r / 0.188, g / 0.164, b / 0.154])
+                    }
+                    Turf if n.y == 0 && self.get(p + IVec3::Y) == Air => {
+                        (Some(Tile::Roots), [1.12, 1.08, 0.95])
+                    }
                     Turf if n.y > 0 => (Some(Tile::Leaves), [0.92, 1.42, 0.54]),
                     Earth | Turf => (Some(Tile::Soil), [1.12, 1.08, 0.95]),
                     Path => (Some(Tile::Soil), [2.62, 3.2, 2.1]),
                     Timber => (Some(Tile::Bark), [0.86, 0.79, 0.68]),
-                    Plank => (Some(Tile::Twigs), [1.51, 1.36, 1.06]),
+                    Plank => (None, [1.; 3]), // topology overlay only
                     Roof => (Some(Tile::Brick), [1.52, 0.89, 0.55]),
                     Plaster => (None, [0.55, 0.39, 0.21]),
                     Light => (None, [1., 0.58, 0.11]),
                     Water => (None, [0.004, 0.19, 0.27]),
                     Foam => (None, [0.62, 0.94, 1.]),
-                    Bush => (None, [0.085, 0.30, 0.039]),
-                    Oak => (None, [0.285, 0.48, 0.022]),
-                    Fir => (None, [0.034, 0.17, 0.063]),
-                    Leaf => (None, [0.135, 0.32, 0.032]),
+                    Bush => (Some(Tile::Leaves), [0.085, 0.30, 0.039]),
+                    Oak => (Some(Tile::Leaves), [0.285, 0.48, 0.022]),
+                    Fir => (Some(Tile::Leaves), [0.034, 0.17, 0.063]),
+                    Leaf => (Some(Tile::Leaves), [0.135, 0.32, 0.032]),
                     Flower => (
                         None,
                         if tint > 1. {
@@ -891,7 +904,7 @@ impl Island {
                 };
                 let tint = tint * shade;
                 if k == Turf && n.y == 0 {
-                    fringe(&mut layers.solid, p, n, u, sun);
+                    fringe(&mut layers.fringe, p, n, u, sun);
                 }
                 if matches!(k, Oak | Fir | Bush) && n.y >= 0 {
                     spray(
@@ -915,19 +928,28 @@ impl Island {
                         true,
                     );
                 }
+                // Sprays above use the original crown color. Only the solid
+                // leaves need compensation for the green atlas albedo.
+                let rgb = if matches!(k, Oak | Bush | Fir | Leaf) {
+                    [rgb[0] / 0.112, rgb[1] / 0.162, rgb[2] / 0.007]
+                } else {
+                    rgb
+                };
                 let batch = match k {
-                    Oak | Bush | Fir | Leaf | Flower => &mut layers.leaves,
-                    Water | Foam => &mut layers.water,
+                    Oak | Bush | Fir | Leaf => &mut layers.leaves,
+                    Flower => &mut layers.flowers,
+                    Water => &mut layers.water,
+                    Foam => &mut layers.foam,
                     Light => &mut layers.lights,
-                    _ if tile.is_some() => &mut layers.atlas,
-                    _ => &mut layers.solid,
+                    Plaster => &mut layers.plaster,
+                    _ => &mut layers.atlas,
                 };
                 let mut uv = tile.map_or([0., 0., 1., 1.], |t| t.uv(p, u, v));
                 let mut turn = false;
-                if matches!(k, Timber | Plank) {
+                if k == Timber {
                     let axis = world.blocks[&p].axis.unit();
                     if n.dot(axis) != 0 {
-                        uv = Tile::Rings.uv(p, u, v);
+                        uv = caps.uv(p, u, v);
                     } else if axis.dot(u) != 0 {
                         turn = true;
                         uv = tile.unwrap().uv(p, v, -u);
@@ -1043,6 +1065,7 @@ pub(super) fn load(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     assets: Res<AssetServer>,
+    maps: Res<super::fittings::Maps>,
     mut lines: Local<Option<(u64, Transform, Transform, Vec<usize>)>>,
 ) {
     if !scenes.island {
@@ -1103,33 +1126,75 @@ pub(super) fn load(
     use aether_voxels::wind::Bend;
     let sprays = Bend::tips(&layers.sprays, 0.28);
     let leaves = Bend::canopy(&layers.leaves, 0.13);
+    let boards = if debug.topology {
+        default()
+    } else {
+        super::board_surfaces(&island.blocks, BlockKind::WoodenPlank, super::WOOD)
+    };
+    let tinted = |d| StandardMaterial {
+        base_color_texture: Some(maps.get(d)),
+        unlit: true,
+        ..default()
+    };
+    let wood = |path: &str| StandardMaterial {
+        base_color_texture: Some(super::load_clamped_texture(&assets, path.into(), true)),
+        perceptual_roughness: 0.72,
+        ..default()
+    };
+    let atlas = StandardMaterial {
+        base_color_texture: Some(super::load_clamped_texture(
+            &assets,
+            "voxel_materials/terrain/textures/base_color.png".into(),
+            true,
+        )),
+        unlit: true,
+        ..default()
+    };
     for (batch, breeze, mut material) in [
         (
-            layers.atlas,
+            boards.grain,
+            None,
+            wood("voxel_materials/wooden_plank/textures/walnut/base_color.png"),
+        ),
+        (
+            boards.cuts,
+            None,
+            wood("voxel_materials/wooden_plank/textures/end_grain.png"),
+        ),
+        (boards.borders, None, super::border_material()),
+        (
+            boards.pins,
             None,
             StandardMaterial {
-                base_color_texture: Some(super::load_clamped_texture(
-                    &assets,
-                    "voxel_materials/terrain/textures/base_color.png".into(),
-                    true,
-                )),
-                unlit: true,
+                base_color_texture: Some(maps.get(Detail::Brass)),
+                ..super::brass_material()
+            },
+        ),
+        (layers.atlas, None, atlas.clone()),
+        (layers.plaster, None, tinted(Detail::Plaster)),
+        (layers.fringe, None, tinted(Detail::Foliage)),
+        (layers.flowers, None, tinted(Detail::Flower)),
+        (
+            layers.foam,
+            None,
+            StandardMaterial {
+                base_color_texture: Some(maps.get(Detail::Foam)),
                 ..default()
             },
         ),
         (
-            layers.solid,
+            layers.frames,
             None,
             StandardMaterial {
-                unlit: true,
+                base_color_texture: Some(maps.get(Detail::Brass)),
                 ..default()
             },
         ),
-        (layers.frames, None, StandardMaterial::default()),
         (
             layers.sprays,
             Some(sprays),
             StandardMaterial {
+                base_color_texture: Some(maps.get(Detail::Foliage)),
                 unlit: true,
                 cull_mode: None,
                 ..default()
@@ -1139,6 +1204,7 @@ pub(super) fn load(
             layers.water,
             None,
             StandardMaterial {
+                base_color_texture: Some(maps.get(Detail::Water)),
                 perceptual_roughness: 0.21,
                 reflectance: 0.6,
                 emissive: LinearRgba::new(0., 0.046, 0.085, 1.),
@@ -1149,24 +1215,20 @@ pub(super) fn load(
             layers.lights,
             None,
             StandardMaterial {
+                base_color_texture: Some(maps.get(Detail::Lantern)),
+                emissive_texture: Some(maps.get(Detail::Lantern)),
                 emissive: LinearRgba::new(1.3, 0.39, 0.03, 1.),
                 ..default()
             },
         ),
-        (
-            layers.leaves,
-            Some(leaves),
-            StandardMaterial {
-                unlit: true,
-                ..default()
-            },
-        ),
+        (layers.leaves, Some(leaves), atlas),
     ] {
         if batch.positions.is_empty() {
             continue;
         }
         if debug.topology {
             material.base_color_texture = None;
+            material.emissive_texture = None;
             material.unlit = true;
         }
         if debug.wireframe {
@@ -1195,6 +1257,18 @@ pub(super) fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn isolated_harbor_stone_samples_the_rock_tile_on_every_face() {
+        let world = VoxelWorld::single(IVec3::ZERO, BlockKind::Stone.into());
+        let layers = Island::from_world(&world).mesh(&world, default());
+        assert_eq!(layers.atlas.uvs.len(), 24);
+        for face in layers.atlas.uvs.chunks_exact(4) {
+            assert!(face.iter().flatten().all(|&x| x > 0. && x < 1. / 3.));
+            assert_ne!(face[0][0], face[2][0]);
+            assert_ne!(face[0][1], face[2][1]);
+        }
+    }
+
     #[test]
     fn canopy_blocks_light_but_keeps_cool_ambient() {
         let mut m = Island::empty();
@@ -1331,7 +1405,11 @@ mod tests {
             layers.water,
             layers.lights,
             layers.atlas,
-            layers.solid,
+            layers.plaster,
+            layers.foam,
+            layers.fringe,
+            layers.flowers,
+            layers.leaves,
             layers.sprays,
         ] {
             assert!(!b.positions.is_empty());

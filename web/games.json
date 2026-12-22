@@ -53,6 +53,7 @@
     "start": "sandbox.start",
     "dependencies": ["sandbox_game"],
     "assets": [
+      "assets/textures/shipwright/glass.png",
       "assets/textures/sky/aether-sky.png",
       "assets/voxel_materials/wooden_plank/textures/walnut/base_color.png",
       "assets/voxel_materials/terrain/textures/base_color.png",

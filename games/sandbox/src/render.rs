@@ -1,4 +1,5 @@
 use super::*;
+use aether_voxels::detail::Detail;
 use aether_voxels::{surface::*, wind::Bend};
 #[derive(Component)]
 pub struct Target;
@@ -14,11 +15,12 @@ pub struct Palette {
     iron: Handle<StandardMaterial>,
     brass: Handle<StandardMaterial>,
     edge: Handle<StandardMaterial>,
-    plain: Handle<StandardMaterial>,
+    herbs: Handle<StandardMaterial>,
     glass: Handle<StandardMaterial>,
     crystal: Handle<StandardMaterial>,
 }
 pub fn setup(
+    images: &mut Assets<Image>,
     cmd: &mut Commands,
     assets: &AssetServer,
     meshes: &mut Assets<Mesh>,
@@ -70,17 +72,23 @@ pub fn setup(
             ..texture("voxel_materials/iron/textures/base_color.png")
         }),
         edge: m.add(border_material()),
-        brass: m.add(brass_material()),
-        plain: m.add(StandardMaterial {
+        brass: m.add(StandardMaterial {
+            base_color_texture: Some(images.add(Detail::Brass.image())),
+            ..brass_material()
+        }),
+        herbs: m.add(StandardMaterial {
+            base_color_texture: Some(images.add(Detail::Foliage.image())),
             cull_mode: None,
             ..default()
         }),
         glass: m.add(StandardMaterial {
+            base_color_texture: Some(assets.load("textures/shipwright/glass.png")),
             base_color: Glass.color(),
             alpha_mode: AlphaMode::Blend,
             ..default()
         }),
         crystal: m.add(StandardMaterial {
+            base_color_texture: Some(images.add(Detail::Crystal.image())),
             base_color: Crystal.color(),
             emissive: LinearRgba::rgb(0.31, 0.015, 0.75),
             ..default()
@@ -143,7 +151,7 @@ pub fn rebuild(
                 Crystal => &p.crystal,
                 _ => &p.brass,
             };
-            add(part.into(), mat, None);
+            add(SurfaceBatch::clamped(part), mat, None);
         }
         let mut herbs = SurfaceBatch::default();
         for (&pos, b) in &g.cells {
@@ -159,13 +167,13 @@ pub fn rebuild(
                     origin,
                     Vec3::X * 0.08,
                     Vec3::new(j as f32 * 0.1, 0.29 - 0.055 * j.abs() as f32, 0.),
-                    [0.; 4],
+                    [0., 0., 1., 1.],
                     [0.2, 0.41, 0.038, 1.],
                 );
             }
         }
         let bend = Bend::tips(&herbs, 0.15);
-        add(herbs, &p.plain, Some(bend));
+        add(herbs, &p.herbs, Some(bend));
     }
 }
 pub fn indicators(
@@ -184,5 +192,75 @@ pub fn indicators(
             ))
             .with_scale(Vec3::new(0.044, delta.length(), 0.044));
         *line.1 = Visibility::Visible;
+    }
+}
+
+#[test]
+fn every_inventory_item_has_a_textured_mesh_after_merging() {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_asset::<Image>()
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .add_systems(
+            Startup,
+            |mut commands: Commands,
+             assets: Res<AssetServer>,
+             mut images: ResMut<Assets<Image>>,
+             mut meshes: ResMut<Assets<Mesh>>,
+             mut materials: ResMut<Assets<StandardMaterial>>| {
+                setup(
+                    &mut images,
+                    &mut commands,
+                    &assets,
+                    &mut meshes,
+                    &mut materials,
+                );
+            },
+        )
+        .add_systems(Update, rebuild);
+    let grids = ITEMS.map(|kind| {
+        let cells = [IVec3::ZERO, IVec3::X].map(|p| (p, kind.into())).into();
+        (
+            kind,
+            app.world_mut()
+                .spawn(Grid {
+                    cells,
+                    source: IVec3::ZERO,
+                })
+                .id(),
+        )
+    });
+    app.update();
+    let world = app.world();
+    let materials = world.resource::<Assets<StandardMaterial>>();
+    let meshes = world.resource::<Assets<Mesh>>();
+    for (kind, id) in grids {
+        let mut textured = false;
+        for child in world.get::<Children>(id).into_iter().flatten() {
+            let handle = world
+                .get::<MeshMaterial3d<StandardMaterial>>(*child)
+                .unwrap();
+            if materials
+                .get(&handle.0)
+                .unwrap()
+                .base_color_texture
+                .is_none()
+            {
+                continue;
+            }
+            let mesh = meshes.get(&world.get::<Mesh3d>(*child).unwrap().0).unwrap();
+            let Some(bevy::mesh::VertexAttributeValues::Float32x2(uvs)) =
+                mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+            else {
+                panic!("Missing UVs for {kind:?}")
+            };
+            assert!(
+                uvs.iter().flatten().all(|v| (0.0..=1.0).contains(v)),
+                "Clamped UVs for {kind:?}"
+            );
+            textured |= uvs.windows(2).any(|p| p[0] != p[1]);
+        }
+        assert!(textured, "Missing texture for {kind:?}");
     }
 }

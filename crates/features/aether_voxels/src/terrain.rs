@@ -4,6 +4,7 @@ mod organic;
 use crate::surface::{SurfaceBatch, pin};
 use BlockKind::*;
 use bevy::prelude::*;
+pub use organic::Caps;
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -34,12 +35,12 @@ impl Tile {
         Some(match block.kind {
             Stone => Self::Rock,
             Dirt | Path => Self::Soil,
-            Oak | Bush | Fir => Self::Leaves,
+            Oak | Bush | Fir | Leaf => Self::Leaves,
             Grass if n == IVec3::Y => Self::Leaves,
             Grass if n == IVec3::NEG_Y || covered => Self::Soil,
             Grass => Self::Roots,
             StoneWall | ReinforcedStone => Self::Ashlar,
-            BrickWall => Self::Brick,
+            BrickWall | Roof => Self::Brick,
             Trunk | Branch if block.axis.unit().dot(n) != 0 => Self::Rings,
             Trunk => Self::Bark,
             Branch => Self::Twigs,
@@ -121,7 +122,7 @@ pub fn surfaces(blocks: &HashMap<IVec3, Block>, displace: bool) -> Terrain {
                 }
                 let (batch, color) = match block.kind {
                     Path => (&mut out.faces, [1.45, 1.26, 1.05, 1.]),
-                    Oak | Bush | Fir => (
+                    Oak | Bush | Fir | Leaf => (
                         &mut out.foliage,
                         match block.kind {
                             Fir => [0.21, 0.65, 0.85, 1.],

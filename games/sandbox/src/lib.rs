@@ -92,6 +92,7 @@ impl Default for Build {
     }
 }
 fn setup(
+    mut images: ResMut<Assets<Image>>,
     mut commands: Commands,
     assets: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -120,7 +121,13 @@ fn setup(
         ..default()
     });
     commands.spawn(grid::meadow());
-    render::setup(&mut commands, &assets, &mut meshes, &mut materials);
+    render::setup(
+        &mut images,
+        &mut commands,
+        &assets,
+        &mut meshes,
+        &mut materials,
+    );
 }
 fn controls(
     mut b: ResMut<Build>,

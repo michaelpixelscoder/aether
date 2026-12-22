@@ -414,8 +414,92 @@ impl Tree {
     }
 }
 #[derive(Component)]
-pub struct RigMesh;
+pub(super) struct RigMesh(BlockKind);
+
+#[derive(Component)]
+pub(super) struct RigidMesh {
+    node: usize,
+    debug: DebugState,
+    cells: Vec<(IVec3, Block)>,
+}
+
+pub(super) fn rigid_meshes(
+    mut commands: Commands,
+    bodies: Query<(Entity, &Body)>,
+    mut existing: Query<(
+        Entity,
+        &ChildOf,
+        &RigidMesh,
+        &mut Transform,
+        &mut Visibility,
+    )>,
+    debug: Res<DebugState>,
+    scenes: Res<harbor::Scenes>,
+    sel: Res<Selection>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    assets: Res<AssetServer>,
+    maps: Res<fittings::Maps>,
+) {
+    let style = DebugState {
+        samples: false,
+        ..*debug
+    };
+    for (id, body) in &bodies {
+        let tree = &body.editor.tree;
+        let visibility = if !debug.samples && (id == sel.ship || scenes.island) {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        let mut cached = std::collections::HashSet::new();
+        for (entity, parent, cache, mut pose, mut vis) in &mut existing {
+            if parent.parent() != id {
+                continue;
+            }
+            let current = tree.nodes.get(cache.node).and_then(|n| n.part.as_ref());
+            if cache.debug != style || !current.is_some_and(|part| part.voxels == cache.cells) {
+                commands.entity(entity).despawn();
+                continue;
+            }
+            cached.insert(cache.node);
+            *pose = tree.local_pose(cache.node);
+            *vis = visibility;
+        }
+        for (node, item) in tree.nodes.iter().enumerate() {
+            let Some(part) = &item.part else { continue };
+            if part.voxels.is_empty() || cached.contains(&node) {
+                continue;
+            }
+            let parent = commands
+                .spawn((
+                    RigidMesh {
+                        node,
+                        debug: style,
+                        cells: part.voxels.clone(),
+                    },
+                    tree.local_pose(node),
+                    visibility,
+                    ChildOf(id),
+                ))
+                .id();
+            let blocks = part.voxels.iter().copied().collect();
+            spawn_blocks(
+                &mut commands,
+                parent,
+                &blocks,
+                style,
+                &mut meshes,
+                &mut materials,
+                &assets,
+                &maps,
+            );
+        }
+    }
+}
+
 pub fn render(
+    debug: Res<DebugState>,
     mut commands: Commands,
     mut bodies: Query<(Entity, &mut Body, &Transform)>,
     sel: Res<Selection>,
@@ -424,7 +508,8 @@ pub fn render(
     mut sim: ResMut<Simulation>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut existing: Query<(&ChildOf, &Mesh3d, &mut Visibility), With<RigMesh>>,
+    maps: Res<fittings::Maps>,
+    mut existing: Query<(&ChildOf, &Mesh3d, &mut Visibility, &RigMesh)>,
 ) {
     let dt = if sim.running {
         time.delta_secs().min(1. / 30.)
@@ -440,7 +525,8 @@ pub fn render(
         let solid: Vec<_> = (0..t.nodes.len())
             .map(|i| t.path(i).all(|j| t.nodes[j].collide))
             .collect();
-        let mut batch = SurfaceBatch::default();
+        let mut cloth = SurfaceBatch::default();
+        let mut rope = SurfaceBatch::default();
         if id == sel.ship || scenes.island {
             for i in 0..t.nodes.len() {
                 if t.nodes[i].part.is_none() {
@@ -460,32 +546,53 @@ pub fn render(
                     solid[i].then_some(&grid),
                     dt,
                 );
+                if debug.samples {
+                    continue;
+                }
+                let Some(sheet) = &part.sheet else { continue };
+                let batch = if sheet.height == 1 {
+                    &mut rope
+                } else {
+                    &mut cloth
+                };
                 part.boxes(frame * part.pose, |tr, size, color| {
-                    draw_box(&mut batch, tr, size, color)
+                    draw_box(batch, tr, size, color)
                 });
             }
         }
-        let empty = batch.positions.is_empty();
-        if let Some((_, mesh, mut vis)) = existing
-            .iter_mut()
-            .find(|(parent, ..)| parent.parent() == id)
-        {
-            *vis = if empty {
-                Visibility::Hidden
-            } else {
-                Visibility::Inherited
-            };
-            if !empty {
-                *meshes.get_mut(&mesh.0).unwrap() = batch.into_mesh();
+        for (kind, batch, texture) in [
+            (BlockKind::Canvas, cloth, maps.cloth.clone()),
+            (
+                BlockKind::Rope,
+                rope,
+                maps.get(aether_voxels::detail::Detail::Rope),
+            ),
+        ] {
+            let empty = batch.positions.is_empty();
+            if let Some((_, mesh, mut vis, _)) = existing
+                .iter_mut()
+                .find(|(parent, _, _, tag)| parent.parent() == id && tag.0 == kind)
+            {
+                *vis = if empty {
+                    Visibility::Hidden
+                } else {
+                    Visibility::Inherited
+                };
+                if !empty {
+                    *meshes.get_mut(&mesh.0).unwrap() = batch.into_mesh();
+                }
+            } else if !empty {
+                commands.spawn((
+                    RigMesh(kind),
+                    ChildOf(id),
+                    bevy::camera::visibility::NoFrustumCulling,
+                    Mesh3d(meshes.add(batch.into_mesh())),
+                    MeshMaterial3d(materials.add(StandardMaterial {
+                        base_color_texture: Some(texture),
+                        ..default()
+                    })),
+                ));
             }
-        } else if !empty {
-            commands.spawn((
-                RigMesh,
-                ChildOf(id),
-                bevy::camera::visibility::NoFrustumCulling,
-                Mesh3d(meshes.add(batch.into_mesh())),
-                MeshMaterial3d(materials.add(StandardMaterial::default())),
-            ));
         }
     }
 }

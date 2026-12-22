@@ -83,6 +83,7 @@ pub fn configure(app: &mut App) {
             sync_voxel_scene,
             studio::lighting,
             rig::render,
+            rig::rigid_meshes,
         )
             .chain(),
     );
@@ -927,6 +928,40 @@ fn sync_voxel_scene(
     for entity in &entities {
         commands.entity(entity).despawn();
     }
+    let samples = debug.samples.then(terrain::samples);
+    let blocks = samples.as_ref().unwrap_or(&world.blocks);
+    let parent = commands
+        .spawn((
+            VoxelEntity,
+            Transform::IDENTITY,
+            Visibility::Inherited,
+            ChildOf(selection.ship),
+        ))
+        .id();
+    spawn_blocks(
+        &mut commands,
+        parent,
+        blocks,
+        *debug,
+        &mut meshes,
+        &mut materials,
+        &asset_server,
+        &fitting_maps,
+    );
+    *last_render = Some((world.revision, *debug));
+}
+
+// Static grids and independently moving assets share the same local-space meshing.
+fn spawn_blocks(
+    commands: &mut Commands,
+    parent: Entity,
+    blocks: &HashMap<IVec3, Block>,
+    debug: DebugState,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    asset_server: &AssetServer,
+    fitting_maps: &fittings::Maps,
+) {
     let mut material_handles = HashMap::new();
     for kind in [BlockKind::WoodenPlank, BlockKind::Iron, BlockKind::Glass] {
         let glass = kind == BlockKind::Glass;
@@ -946,13 +981,13 @@ fn sync_voxel_scene(
             .flatten();
         let normal_map_texture = technical_maps
             .as_ref()
-            .map(|maps| load_clamped_texture(&asset_server, maps.normal.clone(), false));
+            .map(|maps| load_clamped_texture(asset_server, maps.normal.clone(), false));
         let depth_map = technical_maps
             .as_ref()
-            .map(|maps| load_clamped_texture(&asset_server, maps.height.clone(), false));
+            .map(|maps| load_clamped_texture(asset_server, maps.height.clone(), false));
         let orm_texture = technical_maps
             .as_ref()
-            .map(|maps| load_clamped_texture(&asset_server, maps.orm.clone(), false));
+            .map(|maps| load_clamped_texture(asset_server, maps.orm.clone(), false));
         let uses_orm = orm_texture.is_some();
         let handle = materials.add(StandardMaterial {
             base_color: if glass {
@@ -965,7 +1000,7 @@ fn sync_voxel_scene(
                 }
             },
             base_color_texture: Some(load_clamped_texture(
-                &asset_server,
+                asset_server,
                 texture_path.to_owned(),
                 true,
             )),
@@ -1006,7 +1041,7 @@ fn sync_voxel_scene(
     }
     let wooden_end_grain = materials.add(StandardMaterial {
         base_color_texture: Some(load_clamped_texture(
-            &asset_server,
+            asset_server,
             "voxel_materials/wooden_plank/textures/end_grain.png".to_owned(),
             true,
         )),
@@ -1016,8 +1051,6 @@ fn sync_voxel_scene(
         ..default()
     });
     let mut layers = Vec::new();
-    let samples = debug.samples.then(terrain::samples);
-    let blocks = samples.as_ref().unwrap_or(&world.blocks);
     if debug.topology {
         let diagnostic = materials.add(StandardMaterial {
             unlit: true,
@@ -1026,7 +1059,10 @@ fn sync_voxel_scene(
         layers.push((inspect_surfaces(blocks), diagnostic, false));
     } else {
         let border = materials.add(border_material());
-        let brass = materials.add(brass_material());
+        let brass = materials.add(StandardMaterial {
+            base_color_texture: Some(fitting_maps.get(aether_voxels::detail::Detail::Brass)),
+            ..brass_material()
+        });
         for kind in [BlockKind::WoodenPlank, BlockKind::ReinforcedWood] {
             let mut style = WOOD;
             style.fasteners = kind == BlockKind::WoodenPlank;
@@ -1043,25 +1079,28 @@ fn sync_voxel_scene(
             }
         }
         let terrain = terrain::build(blocks);
-        if !terrain.faces.positions.is_empty() || !terrain.skin.positions.is_empty() {
+        if !terrain.faces.positions.is_empty()
+            || !terrain.skin.positions.is_empty()
+            || !terrain.foliage.positions.is_empty()
+        {
             let material = StandardMaterial {
                 base_color_texture: Some(load_clamped_texture(
-                    &asset_server,
+                    asset_server,
                     "voxel_materials/terrain/textures/base_color.png".into(),
                     true,
                 )),
                 normal_map_texture: Some(load_clamped_texture(
-                    &asset_server,
+                    asset_server,
                     "voxel_materials/terrain/textures/normal.png".into(),
                     false,
                 )),
                 occlusion_texture: Some(load_clamped_texture(
-                    &asset_server,
+                    asset_server,
                     "voxel_materials/terrain/textures/orm.png".into(),
                     false,
                 )),
                 metallic_roughness_texture: Some(load_clamped_texture(
-                    &asset_server,
+                    asset_server,
                     "voxel_materials/terrain/textures/orm.png".into(),
                     false,
                 )),
@@ -1078,6 +1117,7 @@ fn sync_voxel_scene(
             }
             let atlas = materials.add(material);
             layers.push((terrain.faces, atlas.clone(), true));
+            layers.push((terrain.foliage, atlas.clone(), true));
             layers.push((terrain.skin, atlas, true));
         }
 
@@ -1090,6 +1130,9 @@ fn sync_voxel_scene(
             layers.push((
                 terrain.iron,
                 materials.add(StandardMaterial {
+                    base_color_texture: Some(
+                        asset_server.load("voxel_materials/iron/textures/base_color.png"),
+                    ),
                     metallic: 0.65,
                     perceptual_roughness: 0.42,
                     ..default()
@@ -1097,12 +1140,12 @@ fn sync_voxel_scene(
                 false,
             ));
         }
-        for (batch, material) in fittings::build(blocks, &fitting_maps) {
+        for (batch, material) in fittings::build(blocks, fitting_maps) {
             layers.push((batch, materials.add(material), false));
         }
         for m in greedy_mesh_filtered(blocks, |_| true, |m| m.kind == BlockKind::Glass) {
             let handle = material_handles[&m.material.kind].clone();
-            layers.push((SurfaceBatch::from(m), handle, false));
+            layers.push((SurfaceBatch::clamped(m), handle, false));
         }
     }
     for (batch, material, tangents) in layers {
@@ -1118,8 +1161,7 @@ fn sync_voxel_scene(
             commands.spawn((
                 Mesh3d(meshes.add(wire(&batch))),
                 MeshMaterial3d(materials.add(wire_material())),
-                ChildOf(selection.ship),
-                VoxelEntity,
+                ChildOf(parent),
                 WireframeEntity,
             ));
         }
@@ -1131,11 +1173,9 @@ fn sync_voxel_scene(
         commands.spawn((
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(material),
-            ChildOf(selection.ship),
-            VoxelEntity,
+            ChildOf(parent),
         ));
     }
-    *last_render = Some((world.revision, *debug));
 }
 
 // SurfaceBatch stores a quad as two triangles with a shared diagonal.
@@ -1217,6 +1257,45 @@ fn wire(batch: &SurfaceBatch) -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_palette_block_has_a_textured_surface_in_a_free_entity() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>();
+        let assets = app.world().resource::<AssetServer>().clone();
+        let maps = fittings::Maps::new(&mut app.world_mut().resource_mut::<Assets<Image>>());
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let world = app.world_mut();
+        for kind in BlockKind::ALL.into_iter().chain(harbor::PALETTE) {
+            let parent = world.spawn_empty().id();
+            let blocks = HashMap::from([(IVec3::ZERO, Block::from(kind))]);
+            spawn_blocks(
+                &mut world.commands(),
+                parent,
+                &blocks,
+                default(),
+                &mut meshes,
+                &mut materials,
+                &assets,
+                &maps,
+            );
+            world.flush();
+            let textured = world
+                .get::<Children>(parent)
+                .into_iter()
+                .flatten()
+                .any(|child| {
+                    let handle = world
+                        .get::<MeshMaterial3d<StandardMaterial>>(*child)
+                        .unwrap();
+                    let mat = materials.get(&handle.0).unwrap();
+                    mat.alpha_mode != AlphaMode::Add && mat.base_color_texture.is_some()
+                });
+            assert!(textured, "Missing texture for {kind:?}");
+        }
+    }
 
     #[test]
     fn rotate_inherit_and_undo_across_materials() {

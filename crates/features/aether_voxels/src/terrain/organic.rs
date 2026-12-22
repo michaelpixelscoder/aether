@@ -15,7 +15,7 @@ pub(super) fn natural(b: Block) -> bool {
 /// Find square cross sections in solid space. Covering part of a cap with
 /// a branch should not rescale the rings on the remaining exposed portion.
 #[derive(Default)]
-pub(super) struct Caps(HashMap<IVec3, (IVec3, i32)>);
+pub struct Caps(HashMap<IVec3, (IVec3, i32)>);
 impl Caps {
     pub fn new(body: &Body) -> Self {
         let mut seen = HashSet::new();
