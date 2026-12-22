@@ -13,7 +13,13 @@
     "description": "Third-person lane running and jumping",
     "start": "runner.start",
     "dependencies": ["runner_game"],
-    "assets": ["assets/characters/kaykit/Knight.glb"]
+    "assets": [
+      "assets/textures/sky/aether-sky.png",
+      "assets/voxel_materials/wooden_plank/textures/walnut/base_color.png",
+      "assets/voxel_materials/terrain/textures/base_color.png",
+      "assets/voxel_materials/terrain/textures/normal.png",
+      "assets/voxel_materials/terrain/textures/orm.png"
+    ]
   },
   {
     "name": "Aether Shipwright",
@@ -36,16 +42,24 @@
       "assets/voxel_materials/iron/textures/normal.png",
       "assets/voxel_materials/iron/textures/height.png",
       "assets/voxel_materials/iron/textures/orm.png",
-      "assets/textures/shipwright/sky.png",
+      "assets/textures/sky/aether-sky.png",
       "assets/textures/shipwright/glass.png"
     ]
   },
   {
     "name": "Sandbox",
     "id": "sandbox",
-    "description": "First-person movement on the grid ground",
+    "description": "Build, fly and grapple across a floating voxel meadow",
     "start": "sandbox.start",
     "dependencies": ["sandbox_game"],
-    "assets": []
+    "assets": [
+      "assets/textures/sky/aether-sky.png",
+      "assets/voxel_materials/wooden_plank/textures/walnut/base_color.png",
+      "assets/voxel_materials/terrain/textures/base_color.png",
+      "assets/voxel_materials/terrain/textures/normal.png",
+      "assets/voxel_materials/terrain/textures/orm.png",
+      "assets/voxel_materials/wooden_plank/textures/end_grain.png",
+      "assets/voxel_materials/iron/textures/base_color.png"
+    ]
   }
 ]

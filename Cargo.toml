@@ -59,7 +59,6 @@ bevy = { version = "0.18.1", default-features = false, features = [
 aether_app = { path = "crates/foundation/aether_app" }
 aether_first_person = { path = "crates/features/aether_first_person" }
 aether_runner = { path = "crates/features/aether_runner" }
-aether_grid_ground = { path = "crates/presentation/aether_grid_ground" }
 aether_voxels = { path = "crates/features/aether_voxels" }
 aether_flexible = { path = "crates/features/aether_flexible" }
 voxelize-core = "3.0.0"

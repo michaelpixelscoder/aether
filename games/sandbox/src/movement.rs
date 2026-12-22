@@ -1,0 +1,239 @@
+use super::*;
+use bevy::input::mouse::MouseMotion;
+#[derive(Component, Default)]
+pub struct Motion {
+    velocity: Vec3,
+    flying: bool,
+    grounded: bool,
+    last_jump: Option<f32>,
+    pub eye: f32,
+    pub tether: Option<(Vec3, f32)>,
+}
+const STAND: f32 = 1.62;
+
+pub fn overlaps(camera: Vec3, eye: f32, cell: IVec3) -> bool {
+    let delta = camera - cell.as_vec3();
+    delta.x.abs() < 0.79 && delta.z.abs() < 0.79 && delta.y < eye + 0.4999 && delta.y > -0.68
+}
+fn blocked(
+    p: Vec3,
+    height: f32,
+    bodies: &Query<(&Grid, &Transform), Without<FirstPersonPlayer>>,
+) -> bool {
+    let base = p.round().as_ivec3();
+    for x in -1..=1 {
+        for y in -2..=1 {
+            for z in -1..=1 {
+                let c = base + IVec3::new(x, y, z);
+                if overlaps(p, height, c)
+                    && bodies
+                        .iter()
+                        .any(|(g, t)| g.cells.contains_key(&(c - t.translation.as_ivec3())))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+pub fn drive(
+    time: Res<Time>,
+    mut b: ResMut<Build>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut motion: MessageReader<MouseMotion>,
+    mut player: Single<(&mut Transform, &mut FirstPersonPlayer, &mut Motion)>,
+    bodies: Query<(&Grid, &Transform), Without<FirstPersonPlayer>>,
+) {
+    let delta = motion.read().map(|m| m.delta).sum::<Vec2>();
+    let (tr, ctrl, m) = &mut *player;
+    let m = &mut **m;
+    if m.eye == 0. {
+        m.eye = STAND;
+    }
+    if !b.active || b.skip {
+        m.tether = None;
+        return;
+    }
+    ctrl.yaw -= delta.x * ctrl.mouse_sensitivity;
+    ctrl.pitch = (ctrl.pitch - delta.y * ctrl.mouse_sensitivity).clamp(-1.54, 1.54);
+    tr.rotation = Quat::from_euler(EulerRot::YXZ, ctrl.yaw, ctrl.pitch, 0.);
+    let held = |k| keys.pressed(k);
+    let axis = |a, c| (held(a) as i32 - held(c) as i32) as f32;
+    let input = Quat::from_rotation_y(ctrl.yaw)
+        * Vec3::new(
+            axis(KeyCode::KeyD, KeyCode::KeyA),
+            0.,
+            axis(KeyCode::KeyS, KeyCode::KeyW),
+        )
+        .normalize_or_zero();
+    let jump = keys.just_pressed(KeyCode::Space);
+    let now = time.elapsed_secs();
+    if jump {
+        if m.last_jump.is_some_and(|t| now - t < 0.33) {
+            m.flying = !m.flying;
+            m.last_jump = None;
+            m.velocity.y = 0.;
+        } else {
+            m.last_jump = Some(now);
+            if m.grounded {
+                m.velocity.y = 8.;
+                m.grounded = false;
+            }
+        }
+    }
+    if keys.just_pressed(KeyCode::KeyF) {
+        m.tether = bodies
+            .iter()
+            .filter_map(|(g, t)| {
+                aether_voxels::trace_within(
+                    tr.translation - t.translation,
+                    *tr.forward(),
+                    &g.cells,
+                    36.,
+                )
+            })
+            .map(|(d, _)| d)
+            .min_by(f32::total_cmp)
+            .map(|d| (tr.translation + *tr.forward() * d, d));
+        if m.tether.is_some() {
+            m.flying = false;
+            m.velocity += *tr.forward() * 4. + Vec3::Y * 4.;
+        }
+    }
+    if !held(KeyCode::KeyF) {
+        m.tether = None;
+    }
+    let crouch = held(KeyCode::ShiftLeft);
+    let run = held(KeyCode::ControlLeft) || held(KeyCode::KeyR);
+    let height = if crouch && !m.flying { 1.08 } else { STAND };
+    let raised = tr.translation + Vec3::Y * (height - m.eye);
+    if !blocked(raised, height, &bodies) {
+        tr.translation = raised;
+        m.eye = height;
+    }
+    let glide =
+        held(KeyCode::Space) && m.velocity.y < 0. && !m.grounded && !m.flying && m.tether.is_none();
+    b.mode = if m.tether.is_some() {
+        "Swing"
+    } else if m.flying {
+        "Fly"
+    } else if glide {
+        "Glide"
+    } else if crouch {
+        "Crouch"
+    } else if run {
+        "Run"
+    } else {
+        "Walk"
+    };
+    let dt = time.delta_secs().min(0.12);
+    let steps = (dt * 120.).ceil().max(1.) as usize;
+    let step = dt / steps as f32;
+    for _ in 0..steps {
+        if m.flying {
+            m.velocity = (input + Vec3::Y * axis(KeyCode::Space, KeyCode::ShiftLeft))
+                * if run { 16. } else { 8. };
+        } else {
+            m.velocity.y = (m.velocity.y - 22. * step).max(if glide { -2.4 } else { -30. });
+            if let Some((point, length)) = &mut m.tether {
+                *length = (*length - step * 4.).max(2.);
+                let radial = (tr.translation - *point).normalize_or_zero();
+                m.velocity += input * step * 10.;
+                let excess = tr.translation.distance(*point) - *length;
+                if excess > 0. {
+                    let pull = (m.velocity.dot(radial) + excess * 12.).max(0.);
+                    m.velocity -= radial * pull;
+                }
+            } else {
+                let speed = if glide {
+                    10.
+                } else if crouch {
+                    2.
+                } else if run {
+                    ctrl.speed
+                } else {
+                    4.6
+                };
+                let target = if glide && input == Vec3::ZERO {
+                    Quat::from_rotation_y(ctrl.yaw) * Vec3::NEG_Z
+                } else {
+                    input
+                };
+                let horizontal = m.velocity * Vec3::new(1., 0., 1.);
+                m.velocity += (target * speed - horizontal)
+                    * (step * if m.grounded { 24. } else { 5. }).min(1.);
+            }
+        }
+        m.grounded = false;
+        m.velocity = m.velocity.clamp_length_max(32.);
+        for i in [0, 2, 1] {
+            let mut next = tr.translation;
+            next[i] += m.velocity[i] * step;
+            if blocked(next, m.eye, &bodies) {
+                if i == 1 && m.velocity.y < 0. {
+                    m.grounded = true;
+                    next.y = (next.y - m.eye - 0.5).round() + 0.5 + m.eye;
+                    tr.translation = next;
+                }
+                m.velocity[i] = 0.;
+            } else {
+                tr.translation = next;
+            }
+        }
+    }
+    if tr.translation.y < -42. {
+        tr.translation = Vec3::new(0., 18., 6.);
+        *m = Motion {
+            eye: STAND,
+            flying: true,
+            ..default()
+        };
+    }
+}
+
+#[test]
+fn standing_jumping_and_gliding_land_on_the_same_floor() {
+    let mut app = App::new();
+    let mut time = Time::<()>::default();
+    time.advance_by(std::time::Duration::from_secs_f32(1. / 60.));
+    app.insert_resource(time)
+        .insert_resource(Build {
+            active: true,
+            ..default()
+        })
+        .init_resource::<ButtonInput<KeyCode>>()
+        .add_message::<MouseMotion>()
+        .add_systems(Update, drive);
+    app.world_mut().spawn(grid::meadow());
+    let id = app
+        .world_mut()
+        .spawn((
+            FirstPersonPlayer::default(),
+            Motion::default(),
+            Transform::from_xyz(0., 2.12, 6.),
+        ))
+        .id();
+    app.update();
+    assert!(app.world().get::<Motion>(id).unwrap().grounded);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Space);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .clear();
+    for _ in 0..28 {
+        app.update();
+    }
+    assert_eq!(app.world().resource::<Build>().mode, "Glide");
+    assert!(app.world().get::<Transform>(id).unwrap().translation.y > 3.);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .release(KeyCode::Space);
+    for _ in 0..55 {
+        app.update();
+    }
+    assert!(app.world().get::<Motion>(id).unwrap().grounded);
+    assert!((app.world().get::<Transform>(id).unwrap().translation.y - 2.12).abs() < 0.001);
+}

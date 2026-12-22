@@ -1,3 +1,9 @@
+mod blocks;
+pub use blocks::BlockKind;
+pub mod terrain;
+pub mod wind;
+use surface::GrainAxis;
+pub type Block = surface::SurfaceMaterial<BlockKind>;
 pub mod filtering;
 pub mod fixtures;
 pub mod surface;
@@ -832,5 +838,49 @@ mod tests {
                 .uvs
                 .contains(&[4.0 / 5.0 - 0.5 / 1280.0, 1.0 / 5.0 - 0.5 / 1280.0])
         );
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Hit {
+    pub cell: IVec3,
+    pub normal: IVec3,
+}
+pub fn trace(origin: Vec3, direction: Vec3, blocks: &HashMap<IVec3, Block>) -> Option<(f32, Hit)> {
+    trace_within(origin, direction, blocks, 2000.)
+}
+pub fn trace_within(
+    origin: Vec3,
+    direction: Vec3,
+    blocks: &HashMap<IVec3, Block>,
+    reach: f32,
+) -> Option<(f32, Hit)> {
+    let mut cell = (origin + Vec3::splat(0.5)).floor().as_ivec3();
+    let step = direction.signum().as_ivec3();
+    let stride = direction.abs().recip();
+    let mut next = (cell.as_vec3() + step.as_vec3() * 0.5 - origin) / direction;
+    for i in 0..3 {
+        if direction[i] == 0. {
+            next[i] = f32::INFINITY;
+        }
+    }
+    loop {
+        let axis = next.min_position();
+        let distance = next[axis];
+        if !distance.is_finite() || distance > reach {
+            return None;
+        }
+        let delta = IVec3::AXES[axis] * step[axis];
+        cell += delta;
+        if blocks.contains_key(&cell) {
+            return Some((
+                distance,
+                Hit {
+                    cell,
+                    normal: -delta,
+                },
+            ));
+        }
+        next[axis] += stride[axis];
     }
 }

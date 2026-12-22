@@ -44,3 +44,10 @@ aside a { color: #9adff0; pointer-events: auto; }
 .loading-track { height: 10px; margin: 14px 0 10px; border: 1px solid #3e5a66; border-radius: 999px; background: #0d1317; overflow: hidden; }
 .loading-bar { height: 100%; width: 100%; transform-origin: left center; transform: scaleX(0); background: linear-gradient(90deg, #56bdd7, #8ff7da); transition: transform 130ms linear; }
 @media (max-width: 650px) { .game { grid-template-columns: 1fr; } aside span { display: none; } .game-header { gap: 10px; padding: 0 12px; } .game-header-info { display: block; } .game-header-info span { display: block; max-width: calc(100vw - 110px); } }
+.shipwright-editor #aether-canvas { top: 0; height: 100vh; }
+.game-active .engine-status, .shipwright-editor .game-header-info { display: none; }
+.shipwright-editor .game-header { top: 4px; right: 8px; left: auto; height: 26px; padding: 0; border: 0; background: transparent; }
+.shipwright-editor .lobby-button { padding: 4px 10px; font-size: 12px; }
+
+/* Winit sets an inline height of 100% after acquiring the canvas. */
+.sandbox-mode #aether-canvas { height: calc(100vh - 56px) !important; }

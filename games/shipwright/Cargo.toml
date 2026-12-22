@@ -17,3 +17,8 @@ bevy.workspace = true
 aether_app.workspace = true
 aether_voxels.workspace = true
 
+bevy_egui = { version = "0.39.1", default-features = false, features = ["render", "default_fonts"] }
+serde_json = "1"
+aether_flexible.workspace = true
+ehttp = "0.5"
+serde = { version = "1", features = ["derive"] }

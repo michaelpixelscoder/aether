@@ -2,12 +2,30 @@
 use super::{Block, BlockKind::*, GrainAxis::*, VoxelWorld};
 use bevy::prelude::*;
 
-pub(super) fn build() -> VoxelWorld {
+pub(super) fn build() -> (VoxelWorld, super::hierarchy::Tree) {
+    let mut t = super::hierarchy::Tree::new("Cloudrunner", "Hull");
+    let deck = t.add(0, "Deck", false);
+    let rig = t.add(0, "Rigging", true);
+
+    let mast = t.add(rig, "Masts", false);
+    let cabin = t.add(0, "Cabin", false);
+    let drives = t.add(0, "Engines", true);
+    let port = t.add(drives, "Port engine", false);
+    let star = t.add(drives, "Starboard engine", false);
+    let owner = std::cell::Cell::new(1);
     let mut world = VoxelWorld {
         blocks: Default::default(),
         revision: 1,
     };
     let mut put = |x, y, z, kind, axis| {
+        t.owners.insert(
+            IVec3::new(x, y, z),
+            if owner.get() == 1 && y >= 9 {
+                deck
+            } else {
+                owner.get()
+            },
+        );
         world
             .blocks
             .insert(IVec3::new(x, y, z), Block { kind, axis });
@@ -48,6 +66,7 @@ pub(super) fn build() -> VoxelWorld {
             }
         }
     }
+    owner.set(deck);
     // Paired pennants hanging over the gunwales.
     for s in [-1, 1] {
         for x in -7..=-4 {
@@ -69,18 +88,12 @@ pub(super) fn build() -> VoxelWorld {
     for (x, y) in [(-30, 13), (-23, 12)] {
         put(x, y, 0, Brass, Y);
     }
-    for y in 7..=14 {
+    for y in [7, 8, 9, 10, 14] {
         put(
             -34,
             y,
             0,
-            if (8..=9).contains(&y) {
-                Lantern
-            } else if (11..14).contains(&y) {
-                Rope
-            } else {
-                Brass
-            },
+            if (8..=9).contains(&y) { Lantern } else { Brass },
             Y,
         );
     }
@@ -98,6 +111,7 @@ pub(super) fn build() -> VoxelWorld {
             }
         }
     }
+    owner.set(cabin);
     // Stern cabin with two tiers of windows, overhanging eaves and a roof rail.
     for y in 10..=21 {
         let (w, start, end): (i32, i32, i32) = match y {
@@ -130,6 +144,7 @@ pub(super) fn build() -> VoxelWorld {
         }
     }
     for s in [-1, 1] {
+        owner.set(cabin);
         for x in 10..=24 {
             if (x - 10) % 3 == 0 {
                 put(x, 22, s * 7, Brass, Y);
@@ -139,6 +154,7 @@ pub(super) fn build() -> VoxelWorld {
         for z in -7..=7 {
             put(17 + s * 7, 23, z, WoodenPlank, Z);
         }
+        owner.set(if s < 0 { port } else { star });
         // Outboard engine. Annular brass collars around a stepped crystal lens.
         for x in 4i32..=22 {
             for dy in -5..=5 {
@@ -182,6 +198,7 @@ pub(super) fn build() -> VoxelWorld {
             }
         }
     }
+    owner.set(mast);
     // Mainmast, fighting top, yards and forked pennant.
     for y in 10..=46 {
         let w = if y < 14 {
@@ -233,39 +250,140 @@ pub(super) fn build() -> VoxelWorld {
             );
         }
     }
-    // A filled sail with an eight-point compass rose woven into both faces.
-    for h in -11i32..=11 {
-        let x = -6 - (121 - h * h) / 31;
-        for z in -17i32..=17 {
-            let (a, b) = (z.abs().max(h.abs()), z.abs().min(h.abs()));
-            let r = h * h + z * z;
-            let gold = (45..=58).contains(&r)
-                || (a <= 10 && b == 0)
-                || a + 4 * b <= 8
-                || (a == b && a <= 6);
-            put(x, 27 + h, z, if gold && r > 2 { Brass } else { Canvas }, Z);
-        }
-    }
+    owner.set(mast);
     // Seat both ends of the cloth against their yards.
     for y in [15, 39] {
         for z in -17..=17 {
             put(-6, y, z, WoodenPlank, Z);
         }
     }
-    // Stays and shrouds land on deck posts.
-    for i in 1..32 {
-        put(-3 - i * 31 / 32, 46 - i, 0, Rope, Y);
-    }
     for s in [-1, 1] {
-        for i in 1..16 {
-            put(-5 + i, 39 - i, s * (19 - i), Rope, X);
-        }
         put(-5, 38, s * 18, Brass, Y);
         put(11, 24, s * 4, Brass, Y);
         put(11, 23, s * 4, Brass, X);
-        for i in 1..12 {
-            put(-5 + i, 15 - i / 2, s * (18 - i * 9 / 12), Rope, X);
+        put(7, 9, s * 9, Brass, Y);
+    }
+    use super::rig::{Part, Pattern};
+    t.attach("Running rigging", Part::default(), true);
+    let group = t.focus;
+    let mut sail = Part::span(
+        Vec3::new(-6., 38., -17.),
+        Vec3::new(-6., 38., 17.),
+        Pattern::new(35, 23),
+    );
+    // Tie both hems to the yards and cut extra cloth for a curved belly.
+    let cloth = sail.sheet.as_mut().unwrap();
+    for h in -11i32..=11 {
+        for z in -17i32..=17 {
+            let i = ((h + 11) * 35 + z + 17) as usize;
+            let node = &mut sail.graph.nodes[i];
+            node.position.z = 3.6 * (1. - (h as f32 / 11.).powi(2));
+            if h.abs() == 11 {
+                node.inverse_mass = 0.;
+            }
+            let (a, b) = (z.abs().max(h.abs()), z.abs().min(h.abs()));
+            let r = h * h + z * z;
+            let gold = (45..=58).contains(&r)
+                || (a <= 10 && b == 0)
+                || a + 4 * b <= 8
+                || (a == b && a <= 6);
+            cloth.tiles[i].color = if gold && r > 2 {
+                [235, 164, 66]
+            } else {
+                [24, 46, 99]
+            };
         }
     }
-    world
+    sail.set_rest_shape();
+    sail.dynamic = true;
+    t.attach("Compass mainsail", sail, false);
+    let mut line = |name: &str, a: Vec3, b: Vec3, sag: f32| {
+        t.select(group);
+        t.attach(
+            name,
+            Part::line(a, b, a.distance(b).ceil() as usize, sag),
+            false,
+        );
+    };
+    line(
+        "Forestay",
+        Vec3::new(-3., 46., 0.),
+        Vec3::new(-34., 14., 0.),
+        0.85,
+    );
+    line(
+        "Lantern cord",
+        Vec3::new(-34., 14., 0.),
+        Vec3::new(-34., 10., 0.),
+        0.,
+    );
+    for (side, s) in [("Port", -1.), ("Starboard", 1.)] {
+        line(
+            &format!("{side} brace"),
+            Vec3::new(-5., 38., s * 18.),
+            Vec3::new(11., 24., s * 4.),
+            0.75,
+        );
+        line(
+            &format!("{side} shroud"),
+            Vec3::new(-5., 15., s * 18.),
+            Vec3::new(7., 9., s * 9.),
+            0.55,
+        );
+    }
+    t.select(0);
+    let mut anvil = Part {
+        dynamic: true,
+        pose: Transform::from_xyz(-11., 10., 4.),
+        ..default()
+    };
+    for (y, xs, depth) in [
+        (0, -1..=1, 1),
+        (1, 0..=0, 0),
+        (2, -2..=1, 1),
+        (2, -3..=-3, 0),
+    ] {
+        for x in xs {
+            for z in -depth..=depth {
+                anvil.voxels.push((IVec3::new(x, y, z), Iron.into()));
+            }
+        }
+    }
+    t.attach("Anvil", anvil, false);
+    t.select(0);
+    (world, t)
+}
+
+#[cfg(test)]
+#[test]
+fn generated_ship_groups_own_real_geometry() {
+    let (w, mut tree) = build();
+    tree.refresh(&w);
+    for node in &tree.nodes {
+        assert!(
+            node.bounds.count > 0 || node.part.is_some(),
+            "{}",
+            node.name
+        );
+    }
+    let anvil = tree.nodes.iter().find(|n| n.name == "Anvil").unwrap();
+    let part = anvil.part.as_ref().unwrap();
+    assert!(anvil.collide && part.dynamic && !part.voxels.is_empty());
+    assert!(part.voxels.iter().all(|(p, _)| {
+        !w.blocks
+            .contains_key(&(*p + part.pose.translation.as_ivec3()))
+    }));
+    let sheets: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter_map(|n| n.part.as_ref()?.sheet.as_ref())
+        .collect();
+    assert_eq!(sheets.iter().filter(|s| s.height == 1).count(), 6);
+    let sail = sheets.iter().find(|s| s.width == 35).unwrap();
+    assert_eq!(sail.tiles[11 * 35 + 24].color, [235, 164, 66]);
+    for (&cell, b) in &w.blocks {
+        if b.kind == Crystal {
+            assert!(tree.nodes[tree.owner(cell)].name.ends_with("engine"));
+        }
+    }
 }

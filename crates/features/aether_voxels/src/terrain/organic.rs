@@ -1,7 +1,7 @@
 //! Shared lattice for displaced surfaces. UV seams have independent vertices
 //! but share the same body-local position and smooth normal.
 use super::{Block, BlockKind::*, Tile};
-use aether_voxels::surface::SurfaceBatch;
+use crate::surface::SurfaceBatch;
 use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 

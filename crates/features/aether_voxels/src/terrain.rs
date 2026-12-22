@@ -1,14 +1,15 @@
 //! Face rules for the shared three-by-three terrain atlas and iron trim.
 use super::{Block, BlockKind, GrainAxis};
 mod organic;
+use crate::surface::{SurfaceBatch, pin};
 use BlockKind::*;
-use aether_voxels::surface::{SurfaceBatch, pin};
 use bevy::prelude::*;
 use std::collections::HashMap;
 
 #[derive(Default)]
-pub(super) struct Terrain {
+pub struct Terrain {
     pub faces: SurfaceBatch,
+    pub foliage: SurfaceBatch,
     pub skin: SurfaceBatch,
     pub vegetation: SurfaceBatch,
     pub plates: SurfaceBatch,
@@ -16,7 +17,7 @@ pub(super) struct Terrain {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Tile {
+pub enum Tile {
     Rock,
     Soil,
     Leaves,
@@ -32,7 +33,8 @@ impl Tile {
     fn select(block: Block, n: IVec3, covered: bool) -> Option<Self> {
         Some(match block.kind {
             Stone => Self::Rock,
-            Dirt => Self::Soil,
+            Dirt | Path => Self::Soil,
+            Oak | Bush | Fir => Self::Leaves,
             Grass if n == IVec3::Y => Self::Leaves,
             Grass if n == IVec3::NEG_Y || covered => Self::Soil,
             Grass => Self::Roots,
@@ -45,7 +47,7 @@ impl Tile {
         })
     }
 
-    fn uv(self, p: IVec3, u: IVec3, v: IVec3) -> [f32; 4] {
+    pub fn uv(self, p: IVec3, u: IVec3, v: IVec3) -> [f32; 4] {
         let col = self as usize % 3;
         let row = self as usize / 3;
         // The atlas compiler pads every 384px tile by 16px. Natural
@@ -74,7 +76,11 @@ impl Tile {
     }
 }
 
-pub(super) fn build(blocks: &HashMap<IVec3, Block>) -> Terrain {
+pub fn build(blocks: &HashMap<IVec3, Block>) -> Terrain {
+    surfaces(blocks, true)
+}
+/// Use the same oriented atlas faces without subdividing distant terrain.
+pub fn surfaces(blocks: &HashMap<IVec3, Block>, displace: bool) -> Terrain {
     let mut out = Terrain::default();
     let mut skin = organic::Skin::default();
     let caps = organic::Caps::new(blocks);
@@ -109,11 +115,23 @@ pub(super) fn build(blocks: &HashMap<IVec3, Block>) -> Terrain {
                     Tile::Soil | Tile::Roots => [0.82, 0.86, 0.86, 1.],
                     _ => [1.; 4],
                 };
-                if organic::natural(block) {
+                if displace && organic::natural(block) {
                     skin.face(blocks, cell, u, v, tile, uv, color);
                     continue;
                 }
-                out.faces.quad(
+                let (batch, color) = match block.kind {
+                    Path => (&mut out.faces, [1.45, 1.26, 1.05, 1.]),
+                    Oak | Bush | Fir => (
+                        &mut out.foliage,
+                        match block.kind {
+                            Fir => [0.21, 0.65, 0.85, 1.],
+                            Bush => [0.58, 0.85, 0.4, 1.],
+                            _ => [1.23, 1.13, 0.46, 1.],
+                        },
+                    ),
+                    _ => (&mut out.faces, color),
+                };
+                batch.quad(
                     center - (u + v).as_vec3() * 0.5,
                     u.as_vec3(),
                     v.as_vec3(),
@@ -143,8 +161,8 @@ fn plate(out: &mut Terrain, body: &HashMap<IVec3, Block>, cell: IVec3, n: IVec3,
         IVec3::AXES[(body[&cell].axis as usize + 1) % 3]
     };
     let u = v.cross(n);
-    let edges = aether_voxels::surface::face_edges(body, cell, n, u, v)
-        .map(|e| e != aether_voxels::surface::Edge::Connected);
+    let edges = crate::surface::face_edges(body, cell, n, u, v)
+        .map(|e| e != crate::surface::Edge::Connected);
     let interval = |s: i32| {
         let k = s.rem_euclid(3);
         let (a, b) = if s.div_euclid(3) % 2 == 0 {
@@ -250,7 +268,7 @@ fn straps(
     }
 }
 
-pub(super) fn samples() -> HashMap<IVec3, Block> {
+pub fn samples() -> HashMap<IVec3, Block> {
     let mut blocks = HashMap::new();
     for (i, kind) in [
         Stone,
@@ -372,4 +390,26 @@ mod tests {
         assert_eq!(wall.faces.positions.len(), 40);
         assert!(wall.iron.positions.is_empty());
     }
+}
+
+pub fn atlas(assets: &AssetServer) -> StandardMaterial {
+    let linear = |path: &'static str| {
+        assets.load_with_settings(path, |s: &mut bevy::image::ImageLoaderSettings| {
+            s.is_srgb = false
+        })
+    };
+    let orm = linear("voxel_materials/terrain/textures/orm.png");
+    StandardMaterial {
+        base_color_texture: Some(assets.load("voxel_materials/terrain/textures/base_color.png")),
+        normal_map_texture: Some(linear("voxel_materials/terrain/textures/normal.png")),
+        occlusion_texture: Some(orm.clone()),
+        metallic_roughness_texture: Some(orm),
+        perceptual_roughness: 1.,
+        ..default()
+    }
+}
+pub fn textured(batch: SurfaceBatch) -> Mesh {
+    let mut mesh = batch.into_mesh();
+    mesh.generate_tangents().expect("oriented terrain faces");
+    mesh
 }

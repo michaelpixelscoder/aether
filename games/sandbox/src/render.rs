@@ -1,0 +1,188 @@
+use super::*;
+use aether_voxels::{surface::*, wind::Bend};
+#[derive(Component)]
+pub struct Target;
+#[derive(Component)]
+pub struct Line;
+#[derive(Component)]
+pub struct Layer;
+#[derive(Resource)]
+pub struct Palette {
+    atlas: Handle<StandardMaterial>,
+    wood: Handle<StandardMaterial>,
+    end: Handle<StandardMaterial>,
+    iron: Handle<StandardMaterial>,
+    brass: Handle<StandardMaterial>,
+    edge: Handle<StandardMaterial>,
+    plain: Handle<StandardMaterial>,
+    glass: Handle<StandardMaterial>,
+    crystal: Handle<StandardMaterial>,
+}
+pub fn setup(
+    cmd: &mut Commands,
+    assets: &AssetServer,
+    meshes: &mut Assets<Mesh>,
+    m: &mut Assets<StandardMaterial>,
+) {
+    let highlight = m.add(StandardMaterial {
+        base_color: Color::srgb(1., 0.87, 0.42),
+        unlit: true,
+        ..default()
+    });
+    let cube = meshes.add(Cuboid::default());
+    cmd.spawn((Target, Transform::default(), Visibility::Hidden))
+        .with_children(|c| {
+            for i in 0..3 {
+                for a in [-0.504, 0.504] {
+                    for b in [-0.504, 0.504] {
+                        let mut size = Vec3::splat(0.016);
+                        size[i] = 1.025;
+                        let p = Vec3::AXES[(i + 1) % 3] * a + Vec3::AXES[(i + 2) % 3] * b;
+                        c.spawn((
+                            Mesh3d(cube.clone()),
+                            MeshMaterial3d(highlight.clone()),
+                            Transform::from_translation(p).with_scale(size),
+                        ));
+                    }
+                }
+            }
+        });
+    cmd.spawn((
+        Line,
+        Mesh3d(cube),
+        MeshMaterial3d(m.add(Color::srgb_u8(193, 124, 62))),
+        Visibility::Hidden,
+    ));
+    let texture = |path: &'static str| StandardMaterial {
+        base_color_texture: Some(assets.load(path)),
+        ..default()
+    };
+    cmd.insert_resource(Palette {
+        atlas: m.add(terrain::atlas(assets)),
+        wood: m.add(texture(
+            "voxel_materials/wooden_plank/textures/walnut/base_color.png",
+        )),
+        end: m.add(texture(
+            "voxel_materials/wooden_plank/textures/end_grain.png",
+        )),
+        iron: m.add(StandardMaterial {
+            metallic: 0.54,
+            ..texture("voxel_materials/iron/textures/base_color.png")
+        }),
+        edge: m.add(border_material()),
+        brass: m.add(brass_material()),
+        plain: m.add(StandardMaterial {
+            cull_mode: None,
+            ..default()
+        }),
+        glass: m.add(StandardMaterial {
+            base_color: Glass.color(),
+            alpha_mode: AlphaMode::Blend,
+            ..default()
+        }),
+        crystal: m.add(StandardMaterial {
+            base_color: Crystal.color(),
+            emissive: LinearRgba::rgb(0.31, 0.015, 0.75),
+            ..default()
+        }),
+    });
+}
+pub fn rebuild(
+    mut cmd: Commands,
+    grids: Query<(Entity, &Grid), Changed<Grid>>,
+    old: Query<(Entity, &ChildOf), With<Layer>>,
+    palette: Res<Palette>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let p = &*palette;
+    for (id, g) in &grids {
+        for (child, parent) in &old {
+            if parent.parent() == id {
+                cmd.entity(child).despawn();
+            }
+        }
+        let mut add = |batch: SurfaceBatch, mat: &Handle<StandardMaterial>, wind: Option<Bend>| {
+            if batch.positions.is_empty() {
+                return;
+            }
+            let mesh = if mat == &p.atlas {
+                terrain::textured(batch)
+            } else {
+                batch.into_mesh()
+            };
+            let mut e = cmd.spawn((
+                ChildOf(id),
+                Layer,
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(mat.clone()),
+            ));
+            if let Some(w) = wind {
+                e.insert(w);
+            }
+        };
+        let data = terrain::surfaces(&g.cells, false);
+        add(data.faces, &p.atlas, None);
+        let bend = Bend::canopy(&data.foliage, 0.095);
+        add(data.foliage, &p.atlas, Some(bend));
+        add(data.plates, &p.iron, None);
+        add(data.iron, &p.iron, None);
+        for kind in [WoodenPlank, ReinforcedWood] {
+            let boards = board_surfaces(&g.cells, kind, WOOD);
+            add(boards.grain, &p.wood, None);
+            add(boards.cuts, &p.end, None);
+            add(boards.borders, &p.edge, None);
+            add(boards.pins, &p.brass, None);
+        }
+        for part in aether_voxels::greedy_mesh_filtered(
+            &g.cells,
+            |_| true,
+            |m| matches!(m.kind, Glass | Crystal | Brass),
+        ) {
+            let mat = match part.material.kind {
+                Glass => &p.glass,
+                Crystal => &p.crystal,
+                _ => &p.brass,
+            };
+            add(part.into(), mat, None);
+        }
+        let mut herbs = SurfaceBatch::default();
+        for (&pos, b) in &g.cells {
+            if b.kind != Grass
+                || g.cells.contains_key(&(pos + IVec3::Y))
+                || (pos.x * 17 + pos.z * 37).rem_euclid(5) > 1
+            {
+                continue;
+            }
+            for j in -1i32..=1 {
+                let origin = pos.as_vec3() + Vec3::new(j as f32 * 0.13, 0.49, 0.);
+                herbs.quad(
+                    origin,
+                    Vec3::X * 0.08,
+                    Vec3::new(j as f32 * 0.1, 0.29 - 0.055 * j.abs() as f32, 0.),
+                    [0.; 4],
+                    [0.2, 0.41, 0.038, 1.],
+                );
+            }
+        }
+        let bend = Bend::tips(&herbs, 0.15);
+        add(herbs, &p.plain, Some(bend));
+    }
+}
+pub fn indicators(
+    player: Single<(&Transform, &movement::Motion), With<FirstPersonPlayer>>,
+    mut line: Single<(&mut Transform, &mut Visibility), (With<Line>, Without<FirstPersonPlayer>)>,
+) {
+    let (cam, m) = *player;
+    *line.1 = Visibility::Hidden;
+    if let Some((end, _)) = m.tether {
+        let start = cam.transform_point(Vec3::new(0.26, -0.23, -0.45));
+        let delta = end - start;
+        *line.0 = Transform::from_translation((start + end) * 0.5)
+            .with_rotation(Quat::from_rotation_arc(
+                Vec3::Y,
+                delta.normalize_or(Vec3::Y),
+            ))
+            .with_scale(Vec3::new(0.044, delta.length(), 0.044));
+        *line.1 = Visibility::Visible;
+    }
+}

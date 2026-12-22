@@ -104,12 +104,28 @@ async function selectGame(id, updateUrl) {
   gameHelp.textContent = game.id === "runner"
     ? "Arrow keys or A/D steer · Space jump and glide · Hold F or E to swing"
     : game.id === "shipwright"
-      ? "Click to build · R + click to rotate · Shift-click to remove · M for samples"
-      : "WASD move · Space/Shift vertical · Hold left mouse to look";
+      ? "Tab for Object / Edit mode · Click to select or build · I for island"
+      : game.id === "sandbox" ? "WASD move · Shift crouch · R run · Space jump / hold glide / double fly · F swing · E inventory · G move object" : "WASD move · Space/Shift vertical · Hold left mouse to look";
   canvas.classList.add("is-visible");
   document.body.classList.add("game-active");
   gameHeader.classList.add("is-visible");
   gameLoadingLabel.textContent = "Starting game";
+  if (game.id === "shipwright") {
+    document.body.classList.add("shipwright-editor");
+    canvas.addEventListener("contextmenu", event => event.preventDefault());
+  }
+  if (game.id === "sandbox") {
+    document.body.classList.add("sandbox-mode");
+    canvas.addEventListener("contextmenu", event => event.preventDefault());
+    // Chromium can report the lock transition as a jump back to the origin.
+    const ignoreWarp = event => {
+      if (document.pointerLockElement === canvas &&
+          event.movementX === -event.clientX && event.movementY === -event.clientY &&
+          (event.clientX || event.clientY)) event.stopImmediatePropagation();
+    };
+    window.addEventListener("pointermove", ignoreWarp, true);
+    window.addEventListener("mousemove", ignoreWarp, true);
+  }
   host.start_game(game.id);
   gameLoading.classList.remove("is-visible");
 }

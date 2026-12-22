@@ -1,0 +1,1586 @@
+//! Shared web/native workspace. UI requests are applied in Update before picking.
+use super::*;
+use bevy_egui::{EguiContexts, egui};
+use egui::{Color32 as C, RichText as TextStyle, Ui, pos2, vec2};
+use hierarchy::{Bounds, Change, Tree};
+use library::Asset;
+#[derive(Default, Copy, Clone, PartialEq)]
+enum Action {
+    #[default]
+    None,
+    Undo,
+    Redo,
+    Frame,
+    Save,
+    Paint,
+    Rotate,
+    Delete,
+    Extract,
+    Group,
+    EntityGroup,
+    Copy(usize),
+    Float(usize),
+    Import,
+    Export,
+    Reset,
+    New,
+    Arm(usize),
+}
+#[derive(Default, Copy, Clone, PartialEq, Eq)]
+enum DockTab {
+    #[default]
+    Library,
+    Fabric,
+}
+impl DockTab {
+    const TABS: [(Self, &'static str); 2] =
+        [(Self::Library, "Library"), (Self::Fabric, "Fabric Editor")];
+}
+#[derive(Resource)]
+pub struct Studio {
+    tab: DockTab,
+    pub hover_part: Option<usize>,
+    pub gizmo: Option<gizmo::Gizmo>,
+    pub placing: Option<rig::Pattern>,
+    pub pin: Option<Vec3>,
+    cloud: library::Cloud,
+    brush: [u8; 3],
+    dimensions: [usize; 2],
+    filter: u8,
+    pub toggle: bool,
+    pub switch: bool,
+    pub select: bool,
+    pub rect: egui::Rect,
+    pub held: Option<(IVec3, f32)>,
+    pub armed: Option<usize>,
+    pub assets: Vec<Asset>,
+    action: Action,
+    typing: bool,
+    blocked: bool,
+    hidden: bool,
+    hour: f32,
+    cycle: bool,
+
+    search: String,
+}
+impl Default for Studio {
+    fn default() -> Self {
+        Self {
+            tab: default(),
+            switch: true,
+            toggle: false,
+            select: false,
+            rect: egui::Rect::NOTHING,
+            held: None,
+            armed: None,
+            assets: vec![],
+            hover_part: None,
+            gizmo: None,
+            placing: None,
+            pin: None,
+            cloud: default(),
+            brush: [240, 170, 56],
+            dimensions: [12, 8],
+            filter: 0,
+            action: default(),
+            typing: false,
+            blocked: false,
+            hidden: false,
+            hour: 12.,
+            cycle: false,
+
+            search: String::new(),
+        }
+    }
+}
+impl Studio {
+    pub fn aspect(&self) -> f32 {
+        if self.rect.is_positive() {
+            self.rect.width() / self.rect.height()
+        } else {
+            1.7
+        }
+    }
+    pub fn over(&self, w: &Window) -> bool {
+        !self.blocked
+            && w.cursor_position()
+                .is_some_and(|p| self.rect.contains(pos2(p.x, p.y)))
+    }
+    pub fn focus_edit(&mut self) {
+        if self.action == Action::None {
+            self.action = Action::Frame;
+        }
+    }
+    pub fn cancel(&mut self) {
+        self.gizmo = None;
+        self.placing = None;
+        self.pin = None;
+        self.armed = None;
+        self.held = None;
+    }
+}
+// Keep Tab from also moving egui focus to a menu and consuming the next shortcut.
+pub fn reserve_tab(studio: Res<Studio>, mut contexts: Query<&mut bevy_egui::EguiInput>) {
+    if !studio.typing {
+        for mut input in &mut contexts {
+            input.events.retain(|e| {
+                !matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Tab,
+                        ..
+                    }
+                )
+            });
+        }
+    }
+}
+pub fn keys(
+    mut s: ResMut<Studio>,
+    keys: Res<ButtonInput<KeyCode>>,
+    sel: Res<Selection>,
+    scenes: Res<harbor::Scenes>,
+    mut bodies: Query<&mut Body>,
+    mut debug: ResMut<DebugState>,
+    mut status: ResMut<BlueprintStatus>,
+) {
+    if s.typing {
+        return;
+    }
+    use KeyCode::*;
+    let key = |k| keys.just_pressed(k);
+    let ctrl = keys.pressed(ControlLeft)
+        || keys.pressed(ControlRight)
+        || keys.pressed(SuperLeft)
+        || keys.pressed(SuperRight);
+    if key(KeyI) {
+        s.switch = true
+    }
+    if key(Tab) {
+        s.toggle = true;
+    }
+    if key(KeyH) {
+        s.hidden = !s.hidden
+    }
+    if key(KeyF) {
+        s.action = Action::Frame
+    }
+    if key(KeyB) {
+        debug.topology = !debug.topology;
+    }
+    if key(KeyW) {
+        debug.wireframe = !debug.wireframe;
+    }
+    if key(KeyM) && !scenes.island && sel.editing {
+        debug.samples = !debug.samples;
+    }
+    let Ok(mut body) = bodies.get_mut(sel.active) else {
+        return;
+    };
+    if key(Escape) {
+        s.cancel();
+        body.editor.tree.clear();
+        status.0.clear();
+    }
+    if ctrl && key(KeyS) {
+        s.action = Action::Save;
+        return;
+    }
+    if !sel.editing || s.placing.is_some() {
+        return;
+    }
+    if ctrl {
+        if key(KeyZ) {
+            s.action = if keys.pressed(ShiftLeft) || keys.pressed(ShiftRight) {
+                Action::Redo
+            } else {
+                Action::Undo
+            }
+        }
+        return;
+    }
+    if key(KeyR) || key(KeyG) && !keys.pressed(ShiftLeft) && !keys.pressed(ShiftRight) {
+        s.cancel();
+        s.gizmo = Some(gizmo::Gizmo {
+            rotate: key(KeyR),
+            ..default()
+        });
+        return;
+    }
+    if key(Delete) || key(Backspace) {
+        s.action = Action::Delete
+    }
+    if key(KeyS) || key(KeyA) {
+        s.select = key(KeyS);
+        s.cancel();
+    }
+    for (k, &kind) in BlockKind::KEYS.into_iter().zip(body.palette) {
+        if key(k) {
+            body.editor.material = kind;
+            s.select = false;
+            s.cancel();
+        }
+    }
+}
+pub fn actions(
+    mut s: ResMut<Studio>,
+    sel: Res<Selection>,
+    mut bodies: Query<(&mut Body, &Transform)>,
+    mut camera: Query<&mut OrbitCamera>,
+    mut status: ResMut<BlueprintStatus>,
+    mut debug: ResMut<DebugState>,
+) {
+    let st = &mut *s;
+    if st.armed.is_none() && st.action == Action::None {
+        st.cloud.poll(&mut st.assets, &mut status);
+    }
+    for (mut body, _) in &mut bodies {
+        let Body { editor, world, .. } = &mut *body;
+        editor.tree.refresh(world);
+    }
+    let (mut body, pose) = bodies.get_mut(sel.active).unwrap();
+    let Body {
+        editor: e,
+        world: w,
+        palette,
+        ..
+    } = &mut *body;
+    let t = &mut e.tree;
+    let action = std::mem::take(&mut s.action);
+    if action == Action::None {
+        return;
+    }
+    status.0.clear();
+    match action {
+        Action::Frame => {
+            let b = t.bounds();
+            if b.count == 0 {
+                return;
+            }
+            let mut cam = camera.single_mut().unwrap();
+            cam.center = pose.transform_point(b.center());
+            let span = b.size().as_vec3();
+            let rot = Quat::from_euler(EulerRot::YXZ, cam.yaw, cam.pitch, 0.);
+            let size = |axis: Vec3| span.dot((pose.rotation.inverse() * rot * axis).abs());
+            cam.target_radius = (size(Vec3::Y).max(size(Vec3::X) / s.aspect()) * 2.05
+                + size(Vec3::Z) * 0.5)
+                .clamp(2., 1200.);
+            cam.radius = cam.target_radius;
+            debug.samples = false;
+        }
+        Action::Save => {
+            if t.bounds().count == 0 {
+                return;
+            }
+            let name = if t.picked.is_empty() {
+                t.nodes[t.focus].name.clone()
+            } else {
+                format!(
+                    "Selection {}",
+                    s.assets.iter().filter(|a| a.custom).count() + 1
+                )
+            };
+            let asset = if let Some(part) = &t.nodes[t.focus].part {
+                if t.nodes[t.focus].group {
+                    status.0 = "Select a child to save its asset".into();
+                    return;
+                }
+                Asset {
+                    name,
+                    cells: part.voxels.clone(),
+                    pattern: part.sheet.clone(),
+                    custom: true,
+                    key: String::new(),
+                    preview: None,
+                }
+            } else {
+                Asset::capture(name, w, t, t.focus, true)
+            };
+            s.cancel();
+            s.tab = DockTab::Library;
+            s.search.clear();
+            s.filter = 0;
+            s.cloud.save(asset);
+            status.0 = "Saving to server…".into();
+        }
+        Action::Copy(i) => {
+            s.cloud
+                .request("/copy", Some(serde_json::to_vec(&s.assets[i].key).unwrap()));
+            status.0 = "Copying to code…".into();
+        }
+        Action::EntityGroup => {
+            let center = t.bounds().center();
+            t.attach(
+                "Entity group",
+                rig::Part {
+                    pose: Transform::from_translation(center),
+                    ..default()
+                },
+                true,
+            );
+        }
+        Action::Float(i) => {
+            let a = &s.assets[i];
+            if a.cells.len() > 12000 {
+                status.0 = "Select a smaller prefab (12k maximum)".into();
+                return;
+            }
+            let center = t.bounds().center() + Vec3::Y * (t.bounds().size().y as f32 * 0.5 + 1.);
+            t.attach(
+                &a.name,
+                rig::Part {
+                    pose: Transform::from_translation(center),
+                    voxels: a.cells.clone(),
+                    ..default()
+                },
+                false,
+            );
+        }
+        Action::Arm(i) => {
+            if let Some(pattern) = s.assets[i].pattern.clone() {
+                s.cancel();
+                s.placing = Some(pattern);
+                return;
+            }
+            if s.assets[i]
+                .cells
+                .iter()
+                .any(|(_, b)| !palette.contains(&b.kind))
+            {
+                status.0 = "Select a compatible ship or island first".into();
+                return;
+            }
+            if !sel.editing {
+                s.toggle = true;
+                s.action = Action::Arm(i);
+                return;
+            }
+            s.armed = Some(i);
+            s.select = false;
+            debug.samples = false;
+        }
+        Action::Group => {
+            let id = t.add(
+                if t.nodes[t.focus].part.is_some() {
+                    0
+                } else {
+                    t.parent()
+                },
+                "Voxel group",
+                true,
+            );
+            t.select(id);
+        }
+        Action::Import if sel.active == sel.ship => import_blueprint(w, e, &mut status),
+        Action::Export if sel.active == sel.ship => export_blueprint(w, &mut status),
+        Action::New | Action::Reset if sel.active == sel.ship => {
+            let rev = w.revision + 1;
+            let (world, tree) = if action == Action::New {
+                (
+                    VoxelWorld::single(IVec3::ZERO, BlockKind::WoodenPlank.into()),
+                    Tree::new("Untitled ship", "Hull"),
+                )
+            } else {
+                cloudrunner::build()
+            };
+            *w = world;
+            w.revision = rev;
+            *e = EditorState { tree, ..default() };
+        }
+        Action::Undo if sel.editing => undo(w, e),
+        Action::Redo if sel.editing => redo(w, e),
+        Action::Paint | Action::Rotate | Action::Delete | Action::Extract if sel.editing => {
+            if t.picked.is_empty() || action == Action::Delete && t.picked.len() == w.blocks.len() {
+                return;
+            }
+            let owner = if action == Action::Extract {
+                Some(t.add(t.parent(), "New entity", false))
+            } else {
+                None
+            };
+            let changes = t
+                .picked
+                .iter()
+                .filter_map(|&pos| {
+                    let b = *w.blocks.get(&pos)?;
+                    let old = t.owner(pos);
+                    let after = match action {
+                        Action::Delete => None,
+                        Action::Paint => Some((
+                            Block {
+                                kind: e.material,
+                                ..b
+                            },
+                            old,
+                        )),
+                        Action::Rotate => Some((
+                            Block {
+                                axis: match b.axis {
+                                    GrainAxis::X => GrainAxis::Y,
+                                    GrainAxis::Y => GrainAxis::Z,
+                                    GrainAxis::Z => GrainAxis::X,
+                                },
+                                ..b
+                            },
+                            old,
+                        )),
+                        _ => Some((b, owner.unwrap())),
+                    };
+                    Some(Change {
+                        pos,
+                        before: Some((b, old)),
+                        after,
+                    })
+                })
+                .collect();
+            if let Some(i) = owner {
+                t.select(i)
+            }
+            hierarchy::commit(w, e, changes);
+        }
+        _ => {}
+    }
+    e.tree.refresh(w);
+    if matches!(action, Action::Import | Action::New | Action::Reset) {
+        s.cancel();
+        debug.samples = false;
+        camera.single_mut().unwrap().frame(w, pose);
+    }
+}
+pub fn lighting(
+    mut s: ResMut<Studio>,
+    time: Res<Time>,
+    mut sun: Query<(&mut DirectionalLight, &mut Transform)>,
+    mut ambient: ResMut<GlobalAmbientLight>,
+    mut fill: Query<&mut PointLight>,
+    mut skies: Query<&mut bevy::core_pipeline::Skybox>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    baked: Query<
+        &MeshMaterial3d<StandardMaterial>,
+        (With<harbor::IslandMesh>, Without<WireframeEntity>),
+    >,
+) {
+    if s.cycle {
+        s.hour = (s.hour + time.delta_secs() * 0.4) % 24.;
+    }
+    let angle = (s.hour - 12.) * std::f32::consts::PI / 12.;
+    let day = (angle.cos() * 0.85 + 0.15).clamp(0., 1.);
+    let warm = (1. - angle.cos().abs() * 2.5).max(0.);
+    let tint = Color::linear_rgb(
+        0.09 + 0.91 * day + 0.38 * warm,
+        0.14 + 0.86 * day + 0.1 * warm,
+        0.31 + 0.69 * day,
+    );
+    for (mut l, mut tr) in &mut sun {
+        l.illuminance = 800. + 10200. * day;
+        l.color = tint;
+        tr.rotation = Quat::from_euler(EulerRot::YXZ, angle - 0.26, -0.23 - 0.88 * day, 0.);
+    }
+    for mut sky in &mut skies {
+        sky.brightness = aether_app::skybox::DAY_BRIGHTNESS * (0.045 + 0.955 * day + 0.16 * warm);
+    }
+    ambient.brightness = 145. + 475. * day;
+    for mut l in &mut fill {
+        l.intensity = 840000. * (0.12 + 0.88 * day);
+    }
+    for handle in &baked {
+        if materials
+            .get(handle)
+            .is_some_and(|m| m.unlit && m.base_color != tint)
+        {
+            materials.get_mut(handle).unwrap().base_color = tint;
+        }
+    }
+}
+
+const ACCENT: C = C::from_rgb(99, 222, 204);
+const DIM: C = C::from_rgb(148, 164, 186);
+const GOLD: C = C::from_rgb(235, 184, 106);
+const BG: C = C::from_rgb(22, 27, 36);
+const HEADER: C = C::from_rgb(31, 38, 50);
+fn label(ui: &mut Ui, s: &str) {
+    ui.label(TextStyle::new(s).strong().color(DIM).size(11.));
+}
+fn panel(color: C) -> egui::Frame {
+    egui::Frame::new()
+        .fill(color)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+}
+fn cube(painter: &egui::Painter, c: egui::Pos2, r: f32, col: C) {
+    let a = c + vec2(-r, -r * 0.5);
+    let b = c + vec2(0., -r);
+    let d = c + vec2(r, -r * 0.5);
+    for (points, k) in [
+        (vec![a, b, d, c], 1.3),
+        (vec![a, c, c + vec2(0., r), a + vec2(0., r)], 1.),
+        (vec![c, d, d + vec2(0., r), c + vec2(0., r)], 0.68),
+    ] {
+        painter.add(egui::Shape::convex_polygon(
+            points,
+            col.gamma_multiply(k),
+            egui::Stroke::NONE,
+        ));
+    }
+}
+fn branch(
+    ui: &mut Ui,
+    tree: &mut Tree,
+    i: usize,
+    level: usize,
+    active: bool,
+    click: &mut Option<(usize, bool)>,
+) {
+    let n = &tree.nodes[i];
+    if n.part.is_none() && !n.group && n.bounds.count == 0 {
+        return;
+    }
+    let (row, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 23.), egui::Sense::click());
+    let chosen = active && i == tree.focus;
+    let c = pos2(row.left() + 10. + level as f32 * 15., row.center().y);
+    let p = ui.painter();
+    if chosen || response.hovered() {
+        p.rect_filled(
+            row,
+            4.,
+            if chosen {
+                C::from_rgb(32, 75, 79)
+            } else {
+                HEADER
+            },
+        );
+    }
+    if n.group {
+        let a = if n.open {
+            [(-4., -2.), (4., -2.), (0., 3.)]
+        } else {
+            [(-2., -4.), (-2., 4.), (3., 0.)]
+        };
+        p.add(egui::Shape::convex_polygon(
+            a.map(|(x, y)| c + vec2(x, y)).to_vec(),
+            DIM,
+            egui::Stroke::NONE,
+        ));
+        p.rect_filled(
+            egui::Rect::from_center_size(c + vec2(17., 1.), vec2(14., 10.)),
+            2.,
+            GOLD,
+        );
+        p.rect_filled(
+            egui::Rect::from_center_size(c + vec2(14., -4.), vec2(8., 4.)),
+            1.,
+            GOLD,
+        );
+    } else {
+        cube(p, c + vec2(17., 0.), 6., DIM);
+    }
+    p.text(
+        c + vec2(32., 0.),
+        egui::Align2::LEFT_CENTER,
+        &n.name,
+        egui::FontId::proportional(13.),
+        if chosen { ACCENT } else { C::from_gray(215) },
+    );
+    if response.clicked() {
+        if n.group
+            && response
+                .interact_pointer_pos()
+                .is_some_and(|p| p.x < c.x + 10.)
+        {
+            tree.nodes[i].open = !n.open;
+        } else {
+            *click = Some((i, response.double_clicked()));
+        }
+    }
+    if tree.nodes[i].open {
+        for j in 1..tree.nodes.len() {
+            if tree.nodes[j].parent == Some(i) {
+                branch(ui, tree, j, level + 1, active, click)
+            }
+        }
+    }
+}
+fn details(ui: &mut Ui, body: &mut Body, s: &mut Studio, editing: bool) {
+    let t = &mut body.editor.tree;
+    let id = t.focus;
+    ui.horizontal(|ui| {
+        label(ui, "DETAILS");
+        ui.separator();
+        ui.colored_label(
+            ACCENT,
+            if !t.picked.is_empty() {
+                "Voxel selection"
+            } else if let Some(part) = &t.nodes[id].part {
+                if t.nodes[id].group {
+                    "Entity group"
+                } else if let Some(p) = &part.sheet {
+                    if p.height == 1 { "Rope" } else { "Fabric" }
+                } else {
+                    "Free voxels"
+                }
+            } else if t.nodes[id].group {
+                "Voxel group"
+            } else {
+                "Entity"
+            },
+        );
+    });
+    s.typing |= ui
+        .add(egui::TextEdit::singleline(&mut t.nodes[id].name).desired_width(f32::INFINITY))
+        .has_focus();
+    if let Some(parent) = t.nodes[id].parent {
+        let mut target = parent;
+        egui::ComboBox::from_id_salt("parent")
+            .selected_text(format!("In   {}", t.nodes[parent].name))
+            .show_ui(ui, |ui| {
+                for (j, n) in t.nodes.iter().enumerate() {
+                    if n.group
+                        && (j == 0 || n.part.is_some() == t.nodes[id].part.is_some())
+                        && !t.path(j).any(|a| a == id)
+                    {
+                        ui.selectable_value(&mut target, j, &n.name);
+                    }
+                }
+            });
+        if parent != target {
+            let world = t.local_pose(id);
+            let frame = t.local_pose(target);
+            if let Some(part) = t.nodes[id].part.as_mut() {
+                part.pose.rotation = frame.rotation.inverse() * world.rotation;
+                part.pose.translation =
+                    frame.rotation.inverse() * (world.translation - frame.translation);
+            }
+            t.nodes[id].parent = Some(target);
+            t.nodes[target].open = true;
+            body.world.revision += 1;
+        }
+    }
+    label(ui, "SIMULATION OPTIONS");
+    ui.horizontal_wrapped(|ui| {
+        let n = &mut t.nodes[id];
+        ui.checkbox(&mut n.collide, "Collide");
+        if !n.group
+            && let Some(part) = n.part.as_mut()
+        {
+            if ui
+                .selectable_value(&mut part.dynamic, false, "Static")
+                .clicked()
+            {
+                part.freeze();
+            }
+            ui.selectable_value(&mut part.dynamic, true, "Dynamic");
+        } else if n.part.is_none() {
+            ui.label("Static grid")
+                .on_hover_text("Use a free entity for independent motion");
+        }
+    });
+    if let Some(part) = t.nodes[id].part.as_mut() {
+        ui.horizontal(|ui| {
+            for v in [
+                &mut part.pose.translation.x,
+                &mut part.pose.translation.y,
+                &mut part.pose.translation.z,
+            ] {
+                ui.add(egui::DragValue::new(v).speed(0.1));
+            }
+        });
+        let (x, y, z) = part.pose.rotation.to_euler(EulerRot::XYZ);
+        let mut angles = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
+        ui.horizontal(|ui| {
+            for a in &mut angles {
+                if ui.add(egui::DragValue::new(a).suffix("°")).changed() {
+                    part.pose.rotation = Quat::from_euler(
+                        EulerRot::XYZ,
+                        angles[0].to_radians(),
+                        angles[1].to_radians(),
+                        angles[2].to_radians(),
+                    );
+                    break;
+                }
+            }
+        });
+        if let Some(p) = &mut part.sheet {
+            if p.height > 1 && ui.button("Paint fabric").clicked() {
+                s.tab = DockTab::Fabric;
+            }
+            let d = &mut p.dynamics;
+            egui::Grid::new("flexible_properties")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for (name, value, min, max) in [
+                        ("Thickness", &mut d.thickness, 0.01, 1.),
+                        ("Gap ratio", &mut d.gap, 0., 0.8),
+                        ("Damping", &mut d.damping, 0., 0.5),
+                        ("Wind scale", &mut d.wind, 0., 4.),
+                        ("Gravity scale", &mut d.gravity, 0., 4.),
+                    ] {
+                        ui.label(name);
+                        ui.add(
+                            egui::DragValue::new(value)
+                                .speed(0.005)
+                                .range(min..=max)
+                                .max_decimals(3),
+                        );
+                        ui.end_row();
+                    }
+                });
+        }
+        ui.label(if editing {
+            "G  Move     R  Rotate"
+        } else {
+            "Tab to edit transforms"
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Frame  F").clicked() {
+                s.action = Action::Frame;
+            }
+            if !t.nodes[id].group && ui.button("Save to Library").clicked() {
+                s.action = Action::Save;
+            }
+        });
+        return;
+    }
+    let b = t.bounds();
+    let size = b.size();
+    ui.label(format!(
+        "{} voxels     {} × {} × {}",
+        b.count, size.x, size.y, size.z
+    ));
+    let probe = t
+        .anchor
+        .filter(|a| t.picked.contains(a))
+        .or_else(|| t.picked.iter().next().copied())
+        .or_else(|| body.editor.hover.map(|h| h.cell));
+    if let Some(pos) = probe
+        && let Some(block) = body.world.blocks.get(&pos)
+    {
+        ui.colored_label(
+            GOLD,
+            if t.picked
+                .iter()
+                .any(|p| body.world.blocks.get(p) != Some(block))
+            {
+                "Mixed materials or axes".into()
+            } else {
+                format!("{}   ·   {:?} axis", block.kind.name(), block.axis)
+            },
+        );
+        ui.monospace(format!("X {}   Y {}   Z {}", pos.x, pos.y, pos.z));
+    }
+    if editing && !t.picked.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for (name, a) in [
+                ("Paint", Action::Paint),
+                ("Rotate", Action::Rotate),
+                ("Delete", Action::Delete),
+                ("New entity", Action::Extract),
+            ] {
+                if ui.button(name).clicked() {
+                    s.action = a;
+                }
+            }
+        });
+    }
+    ui.horizontal(|ui| {
+        if ui.button("Save to Library").clicked() {
+            s.action = Action::Save;
+        }
+        if ui.button("Frame  F").clicked() {
+            s.action = Action::Frame;
+        }
+    });
+}
+fn shelf(ui: &mut Ui, s: &mut Studio, body: &mut Body) {
+    ui.horizontal(|ui| {
+        for (tab, title) in DockTab::TABS {
+            ui.selectable_value(
+                &mut s.tab,
+                tab,
+                TextStyle::new(title).color(ACCENT).strong(),
+            );
+        }
+        ui.separator();
+        if s.tab == DockTab::Fabric {
+            ui.color_edit_button_srgb(&mut s.brush);
+            for rgb in [
+                [42, 82, 145],
+                [240, 170, 56],
+                [246, 236, 206],
+                [153, 39, 47],
+                [33, 139, 112],
+                [21, 30, 45],
+            ] {
+                let [r, g, b] = rgb;
+                if ui
+                    .add(egui::Button::new(" ").fill(C::from_rgb(r, g, b)))
+                    .clicked()
+                {
+                    s.brush = rgb
+                }
+            }
+            ui.label("Drag to paint");
+            return;
+        }
+        for (i, text) in ["All", "Code", "User"].into_iter().enumerate() {
+            ui.selectable_value(&mut s.filter, i as u8, text);
+        }
+        if ui.button("Refresh").clicked() {
+            s.cloud.started = false;
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("+  Save selection").clicked() {
+                s.action = Action::Save;
+            }
+            s.typing |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut s.search)
+                        .hint_text("Search assets")
+                        .desired_width(140.),
+                )
+                .has_focus();
+        });
+    });
+    ui.separator();
+    match s.tab {
+        DockTab::Library => library_cards(ui, s),
+        DockTab::Fabric => paint(ui, s, body),
+    }
+}
+fn library_cards(ui: &mut Ui, s: &mut Studio) {
+    let filter = s.search.to_lowercase();
+    let h = ui.available_height().clamp(56., 210.);
+    egui::ScrollArea::horizontal()
+        .id_salt("library-cards")
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (i, a) in s.assets.iter_mut().enumerate() {
+                    if s.filter == 1 && a.custom
+                        || s.filter == 2 && !a.custom
+                        || !a.name.to_lowercase().contains(&filter)
+                    {
+                        continue;
+                    }
+                    let (r, response) =
+                        ui.allocate_exact_size(vec2(h * 1.25, h), egui::Sense::click());
+                    let p = ui.painter();
+                    p.rect_filled(
+                        r,
+                        5.,
+                        if s.armed == Some(i) {
+                            C::from_rgb(32, 75, 79)
+                        } else if response.hovered() {
+                            C::from_rgb(47, 57, 72)
+                        } else {
+                            HEADER
+                        },
+                    );
+                    let center = r.center() - vec2(0., 10.);
+                    let image =
+                        egui::Rect::from_center_size(center, vec2((h - 20.) * 1.428, h - 20.));
+                    p.image(
+                        a.image(ui.ctx()),
+                        image,
+                        egui::Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+                        C::WHITE,
+                    );
+                    p.text(
+                        r.center_bottom() - vec2(0., 5.),
+                        egui::Align2::CENTER_BOTTOM,
+                        &a.name,
+                        egui::FontId::proportional(12.),
+                        C::WHITE,
+                    );
+                    response.context_menu(|ui| {
+                        if a.custom && ui.button("Copy to code").clicked() {
+                            s.action = Action::Copy(i);
+                            ui.close();
+                        }
+                        if a.pattern.is_none() && ui.button("Add as free entity").clicked() {
+                            s.action = Action::Float(i);
+                            ui.close();
+                        }
+                    });
+                    if a.custom {
+                        let button =
+                            egui::Rect::from_min_size(r.min + vec2(3., 3.), vec2(78., 19.));
+                        let hover = response.hover_pos().is_some_and(|p| button.contains(p));
+                        p.rect_filled(
+                            button,
+                            3.,
+                            if hover { C::from_rgb(39, 112, 103) } else { BG },
+                        );
+                        p.text(
+                            button.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Copy to code",
+                            egui::FontId::proportional(11.),
+                            ACCENT,
+                        );
+                        if response.clicked()
+                            && response
+                                .interact_pointer_pos()
+                                .is_some_and(|p| button.contains(p))
+                        {
+                            s.action = Action::Copy(i);
+                            continue;
+                        }
+                    }
+                    if response.clicked() {
+                        s.action = Action::Arm(i);
+                    }
+                    response.on_hover_text(if let Some(p) = &a.pattern {
+                        format!("{} × {} • Click to pin", p.width, p.height)
+                    } else {
+                        format!("{} voxels • Right-click for free placement", a.cells.len())
+                    });
+                }
+            });
+        });
+}
+fn palette(ui: &mut Ui, body: &mut Body, s: &mut Studio, editing: bool) {
+    let size = ((ui.available_width() + 4.) / body.palette.len() as f32 - 4.).clamp(32., 51.);
+    egui::ScrollArea::horizontal()
+        .id_salt("blocks")
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            ui.horizontal(|ui| {
+                for (i, &k) in body.palette.iter().enumerate() {
+                    let (r, res) = ui.allocate_exact_size(vec2(size, 40.), egui::Sense::click());
+                    let p = ui.painter();
+                    let on = body.editor.material == k;
+                    p.rect_filled(
+                        r,
+                        4.,
+                        if on {
+                            C::from_rgb(43, 82, 85)
+                        } else if res.hovered() {
+                            C::from_rgb(52, 62, 73)
+                        } else {
+                            HEADER
+                        },
+                    );
+                    if on {
+                        p.rect_stroke(
+                            r,
+                            4.,
+                            egui::Stroke::new(1.5_f32, ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let c = k.color().to_srgba();
+                    cube(
+                        p,
+                        r.center() + vec2(2., 2.),
+                        11.,
+                        C::from_rgb(
+                            (c.red * 295.) as u8,
+                            (c.green * 295.) as u8,
+                            (c.blue * 295.) as u8,
+                        ),
+                    );
+                    p.text(
+                        r.min + vec2(3., 1.),
+                        egui::Align2::LEFT_TOP,
+                        [
+                            "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "−", "=", "C", "+G",
+                            "V", "L", "T",
+                        ][i],
+                        egui::FontId::monospace(10.),
+                        DIM,
+                    );
+                    if res.clicked() {
+                        body.editor.material = k;
+                        s.cancel();
+                        s.select = false;
+                        if !editing {
+                            s.toggle = true;
+                        }
+                    }
+                    res.on_hover_text(k.name());
+                }
+            });
+        });
+}
+
+pub fn ui(
+    mut contexts: EguiContexts,
+    mut simulation: ResMut<rig::Simulation>,
+    mut camera: Single<(&mut Camera, &GlobalTransform), With<OrbitCamera>>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    mut s: ResMut<Studio>,
+    mut sel: ResMut<Selection>,
+    mut bodies: Query<(&mut Body, &mut Transform)>,
+    scenes: Res<harbor::Scenes>,
+    mut debug: ResMut<DebugState>,
+    mut status: ResMut<BlueprintStatus>,
+) -> Result {
+    let ctx = contexts.ctx_mut()?;
+    let s = &mut *s;
+    let debug = &mut *debug;
+    ctx.style_mut(|style| {
+        style.visuals.panel_fill = BG;
+        style.visuals.window_fill = HEADER;
+        style.visuals.widgets.inactive.weak_bg_fill = C::from_rgb(44, 53, 68);
+        style.visuals.selection.bg_fill = C::from_rgb(35, 97, 96);
+        style.visuals.selection.stroke.color = ACCENT;
+        style.visuals.override_text_color = Some(C::from_rgb(221, 227, 236));
+        style.spacing.interact_size.y = 22.;
+        style.spacing.button_padding = vec2(8., 4.);
+    });
+    let mut groups = 0;
+    let mut entities = 0;
+    let mut total = 0;
+    let ids = if scenes.island {
+        vec![sel.island, sel.ship]
+    } else {
+        vec![sel.ship]
+    };
+    for &id in &ids {
+        let body = bodies.get(id)?.0;
+        total += body.world.blocks.len();
+        for n in &body.editor.tree.nodes {
+            if n.group {
+                groups += 1
+            } else if n.part.is_some() || n.bounds.count > 0 {
+                entities += 1
+            }
+        }
+    }
+    s.typing = false;
+    if !s.hidden {
+        egui::TopBottomPanel::top("banner")
+            .frame(panel(HEADER))
+            .show(ctx, |ui| {
+                egui::MenuBar::new().ui(ui, |ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(21., 22.), egui::Sense::hover());
+                    cube(ui.painter(), r.center(), 9., ACCENT);
+                    ui.label(TextStyle::new("SHIPWRIGHT").size(14.).strong());
+                    ui.add_space(10.);
+                    ui.menu_button("File", |ui| {
+                        if ui.button("Switch level     I").clicked() {
+                            s.switch = true;
+                            ui.close();
+                        }
+                        ui.add_enabled_ui(sel.active == sel.ship, |ui| {
+                            for (text, a) in [
+                                ("Import ship (.vox)", Action::Import),
+                                ("Export ship (.vox)", Action::Export),
+                            ] {
+                                if ui.button(text).clicked() {
+                                    s.action = a;
+                                    ui.close();
+                                }
+                            }
+                            ui.menu_button("Reset ship", |ui| {
+                                if ui.button("Start with one block").clicked() {
+                                    s.action = Action::New;
+                                    ui.close();
+                                }
+                                if ui.button("Replace with Cloudrunner").clicked() {
+                                    s.action = Action::Reset;
+                                    ui.close();
+                                }
+                            });
+                        });
+                    });
+                    ui.menu_button("Edit", |ui| {
+                        for (text, a) in [
+                            ("Undo     Ctrl Z", Action::Undo),
+                            ("Redo     Ctrl Shift Z", Action::Redo),
+                            ("New group", Action::Group),
+                            ("Save to Library     Ctrl S", Action::Save),
+                        ] {
+                            if ui.button(text).clicked() {
+                                s.action = a;
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.menu_button("View", |ui| {
+                        if ui.button("Frame selection     F").clicked() {
+                            s.action = Action::Frame;
+                            ui.close();
+                        }
+                        if ui.button("Hide panels     H").clicked() {
+                            s.hidden = true;
+                            ui.close();
+                        }
+                        ui.checkbox(&mut debug.wireframe, "Wireframe     W");
+                        ui.checkbox(&mut debug.topology, "Surface debug     B");
+                        if !scenes.island {
+                            ui.checkbox(&mut debug.samples, "Material samples");
+                        }
+                    });
+                    ui.menu_button("Help", |ui| {
+                        for text in [
+                            "Tab    Object / Edit",
+                            "Drag    Orbit  •  Middle drag    Pan",
+                            "Scroll    Zoom  •  F    Frame",
+                            "A    Build  •  S    Select",
+                            "G    Move  •  R    Rotate",
+                            "Add    Two clicks pin fabric or rope",
+                            "Hold right for 1s    Remove",
+                            "Build    Shift click removes, Alt click rotates",
+                            "Select    Ctrl click toggles",
+                            "Shift click    Line from anchor",
+                            "Shift + Space click    Volume",
+                            "Esc    Clear or cancel",
+                        ] {
+                            ui.label(text);
+                        }
+                    });
+                    ui.separator();
+                    ui.menu_button(
+                        if scenes.island {
+                            "Sky Harbor"
+                        } else {
+                            "Workshop"
+                        },
+                        |ui| {
+                            for (island, name) in [(true, "Sky Harbor"), (false, "Workshop")] {
+                                if ui.selectable_label(scenes.island == island, name).clicked() {
+                                    s.switch = island != scenes.island;
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+                    let mut body = bodies.get_mut(sel.active).unwrap().0;
+                    let t = &mut body.editor.tree;
+                    for i in t.path(t.focus).collect::<Vec<_>>().into_iter().rev() {
+                        ui.colored_label(DIM, "›");
+                        if ui.button(&t.nodes[i].name).clicked() {
+                            t.select(i);
+                            s.cancel();
+                        }
+                    }
+                });
+            });
+        egui::TopBottomPanel::bottom("status")
+            .frame(panel(HEADER))
+            .show(ctx, |ui| {
+                let b = bodies.get(sel.active).unwrap().0.editor.tree.bounds();
+                let size = b.size();
+                ui.horizontal(|ui| {
+                    for (axis, d, c) in [
+                        ("X", size.x, C::from_rgb(246, 139, 145)),
+                        ("Y", size.y, ACCENT),
+                        ("Z", size.z, C::from_rgb(123, 181, 255)),
+                    ] {
+                        ui.colored_label(c, format!("{axis}  {d}"));
+                    }
+                    ui.separator();
+                    ui.label(format!("{} selected", b.count));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(format!("{groups} groups"));
+                        ui.separator();
+                        ui.label(format!("{entities} entities"));
+                        ui.separator();
+                        ui.label(format!("{total} voxels"));
+                        if !status.0.is_empty() {
+                            ui.separator();
+                            ui.colored_label(GOLD, &status.0);
+                        }
+                    });
+                });
+            });
+        egui::SidePanel::left("sidebar")
+            .default_width(255.)
+            .width_range(205.0..=window.width().max(600.) * 0.49)
+            .resizable(true)
+            .frame(panel(BG))
+            .show(ctx, |ui| {
+                egui::TopBottomPanel::bottom("details")
+                    .resizable(true)
+                    .default_height(267.)
+                    .min_height(96.)
+                    .frame(panel(HEADER))
+                    .show_inside(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .id_salt("props")
+                            .show(ui, |ui| {
+                                details(
+                                    ui,
+                                    &mut bodies.get_mut(sel.active).unwrap().0,
+                                    s,
+                                    sel.editing,
+                                )
+                            });
+                    });
+                ui.horizontal(|ui| {
+                    label(ui, "HIERARCHY");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button("+  Add", |ui| {
+                            for (name, action) in [
+                                ("Voxel group", Action::Group),
+                                ("Entity group", Action::EntityGroup),
+                            ] {
+                                if ui.button(name).clicked() {
+                                    s.action = action;
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            ui.label("Tiles / rope nodes");
+                            ui.horizontal(|ui| {
+                                for v in &mut s.dimensions {
+                                    ui.add(egui::DragValue::new(v).range(2..=64));
+                                }
+                            });
+                            for (label, h) in [("Fabric", s.dimensions[1]), ("Rope", 1)] {
+                                if ui.button(label).clicked() {
+                                    s.cancel();
+                                    s.placing = Some(rig::Pattern::new(s.dimensions[0], h));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt("tree").show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.;
+                    for &id in &ids {
+                        let mut body = bodies.get_mut(id).unwrap().0;
+                        let tree = &mut body.editor.tree;
+                        let mut click = None;
+                        branch(ui, tree, 0, 0, id == sel.active, &mut click);
+                        if let Some((i, frame)) = click {
+                            if id != sel.active && sel.editing {
+                                s.toggle = true;
+                            }
+                            sel.active = id;
+                            tree.select(i);
+                            s.cancel();
+                            if frame {
+                                s.action = Action::Frame;
+                            }
+                        }
+                    }
+                });
+            });
+        egui::TopBottomPanel::bottom("library")
+            .resizable(true)
+            .default_height(149.)
+            .height_range(97.0..=window.height().max(400.) * 0.5)
+            .frame(panel(BG))
+            .show(ctx, |ui| {
+                ui.set_min_height(ui.available_height());
+                shelf(ui, s, &mut bodies.get_mut(sel.active).unwrap().0)
+            });
+        egui::TopBottomPanel::bottom("palette")
+            .frame(panel(C::from_rgb(17, 21, 29)))
+            .show(ctx, |ui| {
+                palette(
+                    ui,
+                    &mut bodies.get_mut(sel.active).unwrap().0,
+                    s,
+                    sel.editing,
+                )
+            });
+        egui::TopBottomPanel::top("tools")
+            .frame(panel(BG))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(if sel.editing {
+                            "Edit Mode   Tab"
+                        } else {
+                            "Object Mode   Tab"
+                        })
+                        .on_hover_text("Toggle with Tab")
+                        .clicked()
+                    {
+                        s.toggle = true;
+                    }
+                    ui.separator();
+                    for (mode, name) in [(true, "Select   S"), (false, "Build   A")] {
+                        if ui
+                            .selectable_label(
+                                sel.editing && s.select == mode && s.armed.is_none(),
+                                name,
+                            )
+                            .clicked()
+                        {
+                            s.select = mode;
+                            s.cancel();
+                            if !sel.editing {
+                                s.toggle = true;
+                            }
+                        }
+                    }
+                    if ui.button("Frame   F").clicked() {
+                        s.action = Action::Frame;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button(
+                            format!(
+                                "Light   {:02}:{:02}",
+                                s.hour as i32,
+                                ((s.hour.fract()) * 60.) as i32
+                            ),
+                            |ui| {
+                                ui.checkbox(&mut s.cycle, "Day cycle");
+                                ui.add(egui::Slider::new(&mut s.hour, 0.0..=24.).text("Hour"));
+                                if ui.button("Noon").clicked() {
+                                    s.hour = 12.;
+                                    s.cycle = false;
+                                }
+                            },
+                        );
+                        ui.menu_button("Dynamic", |ui| {
+                            let sim = &mut *simulation;
+                            if ui
+                                .button(if sim.running {
+                                    "Stop simulation"
+                                } else {
+                                    "Start simulation"
+                                })
+                                .clicked()
+                            {
+                                sim.running = !sim.running;
+                            }
+                            ui.add(
+                                egui::Slider::new(&mut sim.wind, 0.0..=30.)
+                                    .text("Wind speed")
+                                    .suffix(" m/s"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut sim.gravity, 0.0..=30.)
+                                    .text("Gravity")
+                                    .suffix(" m/s²"),
+                            );
+                        });
+                        ui.menu_button("Shading ", |ui| {
+                            if ui.button("Reset shading").clicked() {
+                                *debug = default();
+                            }
+                            ui.checkbox(&mut debug.wireframe, "Wireframe     W");
+                            ui.checkbox(&mut debug.topology, "Surface debug     B");
+                            let mut ao = !debug.no_ao;
+                            if ui.checkbox(&mut ao, "Ambient occlusion").changed() {
+                                debug.no_ao = !ao;
+                            }
+                            ui.separator();
+                            label(ui, "SHIP MATERIALS");
+                            ui.checkbox(&mut debug.uv_view, "UV atlas");
+                            if ui
+                                .button(format!("Map   {}  ›", debug.tech_map.label()))
+                                .clicked()
+                            {
+                                debug.tech_map = debug.tech_map.next();
+                            }
+                        });
+                        ui.separator();
+                        ui.colored_label(
+                            ACCENT,
+                            if s.placing.is_some() {
+                                if s.pin.is_none() {
+                                    "Click first pin".into()
+                                } else {
+                                    "Click second pin".into()
+                                }
+                            } else if let Some(i) = s.armed {
+                                format!("Place {}", s.assets[i].name)
+                            } else if !sel.editing {
+                                "Click an object".into()
+                            } else if s.select {
+                                "Shift line  •  + Space box".into()
+                            } else {
+                                bodies
+                                    .get(sel.active)
+                                    .unwrap()
+                                    .0
+                                    .editor
+                                    .material
+                                    .name()
+                                    .into()
+                            },
+                        );
+                    });
+                });
+            });
+    }
+    let r = ctx.available_rect();
+    s.rect = r;
+
+    s.blocked = egui::Popup::is_any_open(ctx) || ctx.is_using_pointer();
+    let scale = window.scale_factor();
+    let min = Vec2::new(r.left(), r.top()).max(Vec2::ZERO);
+    let origin = (min * scale)
+        .round()
+        .as_uvec2()
+        .min(window.physical_size().saturating_sub(UVec2::ONE));
+    let size = (Vec2::new(r.width(), r.height()) * scale)
+        .round()
+        .as_uvec2()
+        .max(UVec2::ONE)
+        .min(window.physical_size() - origin);
+    if size.min_element() > 0
+        && camera
+            .0
+            .viewport
+            .as_ref()
+            .is_none_or(|v| v.physical_position != origin || v.physical_size != size)
+    {
+        camera.0.viewport = Some(bevy::camera::Viewport {
+            physical_position: origin,
+            physical_size: size,
+            ..default()
+        });
+    }
+    let (mut body, mut pose) = bodies.get_mut(sel.active)?;
+    if let Some(g) = &mut s.gizmo {
+        if gizmo::show(g, ctx, r, &camera.0, camera.1, &mut body, &mut pose) == Some(false) {
+            status.0 = "Move blocked by occupied cells or grid boundary".into();
+        }
+    } else if let Some(pin) = s.pin
+        && let Ok(p) = camera
+            .0
+            .world_to_viewport(camera.1, pose.transform_point(pin))
+    {
+        let painter = ctx
+            .layer_painter(egui::LayerId::background())
+            .with_clip_rect(r);
+        let pt = pos2(p.x, p.y);
+        painter.circle_filled(pt, 6., GOLD);
+        if let Some(q) = ctx.pointer_hover_pos() {
+            painter.line_segment([pt, q], egui::Stroke::new(2_f32, ACCENT));
+        }
+    }
+    if !debug.samples {
+        overlay(ctx, s, &camera.0, camera.1, &body, &pose);
+    }
+    Ok(())
+}
+fn overlay(
+    ctx: &egui::Context,
+    s: &Studio,
+    camera: &Camera,
+    cam: &GlobalTransform,
+    body: &Body,
+    pose: &Transform,
+) {
+    let paint = ctx
+        .layer_painter(egui::LayerId::background())
+        .with_clip_rect(s.rect);
+    let project = |v: Vec3| {
+        camera
+            .world_to_viewport(cam, pose.transform_point(v))
+            .ok()
+            .map(|p| pos2(p.x, p.y))
+    };
+    if let Some((_, secs)) = s.held
+        && let Some(q) = ctx.pointer_hover_pos()
+    {
+        let r = egui::Rect::from_min_size(q + vec2(-36., 22.), vec2(72., 5.));
+        paint.rect_filled(r, 2., BG);
+        paint.rect_filled(
+            egui::Rect::from_min_size(r.min, vec2(72. * secs, 5.)),
+            2.,
+            GOLD,
+        );
+    }
+    let tree = &body.editor.tree;
+    let mut bounds = tree.bounds();
+    if let Some(i) = s.armed
+        && let Some(h) = body.editor.hover
+    {
+        bounds = Bounds::default();
+        for &(p, _) in &s.assets[i].cells {
+            bounds.add(h.cell + h.normal + p);
+        }
+    } else if tree.focus == 0 && tree.picked.is_empty() {
+        return;
+    }
+    if bounds.count == 0 {
+        return;
+    }
+    let min = bounds.min.as_vec3() - Vec3::splat(0.52);
+    let max = bounds.max.as_vec3() + Vec3::splat(0.52);
+    let point = |i: i32| {
+        project(Vec3::new(
+            if i & 1 == 0 { min.x } else { max.x },
+            if i & 2 == 0 { min.y } else { max.y },
+            if i & 4 == 0 { min.z } else { max.z },
+        ))
+    };
+    for i in 0..8 {
+        for d in [1, 2, 4] {
+            if i & d == 0
+                && let (Some(a), Some(b)) = (point(i), point(i | d))
+            {
+                paint.line_segment([a, b], egui::Stroke::new(1.5_f32, GOLD));
+            }
+        }
+    }
+    for &p in tree.picked.iter().take(5000) {
+        if let Some(q) = project(p.as_vec3()) {
+            paint.circle_filled(q, 3., ACCENT);
+        }
+    }
+}
+fn paint(ui: &mut Ui, s: &mut Studio, body: &mut Body) {
+    let t = &mut body.editor.tree;
+    let Some(sheet) = t.nodes[t.focus]
+        .part
+        .as_mut()
+        .and_then(|p| p.sheet.as_mut())
+        .filter(|p| p.height > 1)
+    else {
+        ui.label("Select a fabric or choose Fabric from + Add and click two anchor points.");
+        return;
+    };
+    let side = (ui.available_height() / sheet.height as f32)
+        .min(ui.available_width() / sheet.width as f32)
+        .max(3.);
+    egui::ScrollArea::both().show(ui, |ui| {
+        let (r, response) = ui.allocate_exact_size(
+            vec2(side * sheet.width as f32, side * sheet.height as f32),
+            egui::Sense::click_and_drag(),
+        );
+        let cursor = response
+            .interact_pointer_pos()
+            .filter(|_| response.is_pointer_button_down_on() || response.clicked());
+        let last = response.id.with("previous brush position");
+        let from = ui.data_mut(|d| {
+            let old = d.remove_temp::<egui::Pos2>(last);
+            if let Some(p) = cursor {
+                d.insert_temp(last, p);
+            }
+            old
+        });
+        if let Some(p) = cursor {
+            let start = if response.dragged() {
+                from.unwrap_or(p)
+            } else {
+                p
+            };
+            let steps = (start.distance(p) * 2. / side).ceil().clamp(1., 4096.) as usize;
+            for i in 0..=steps {
+                let pt = start.lerp(p, i as f32 / steps as f32);
+                if r.contains(pt) {
+                    let x = (((pt.x - r.left()) / side) as usize).min(sheet.width - 1);
+                    let y = (((pt.y - r.top()) / side) as usize).min(sheet.height - 1);
+                    sheet.tiles[(sheet.height - 1 - y) * sheet.width + x].color = s.brush;
+                }
+            }
+        }
+        for (i, tile) in sheet.tiles.iter().enumerate() {
+            let rect = egui::Rect::from_min_size(
+                r.min
+                    + vec2(
+                        (i % sheet.width) as f32,
+                        (sheet.height - 1 - i / sheet.width) as f32,
+                    ) * side,
+                vec2(side, side),
+            );
+
+            let [r, g, b] = tile.color;
+            ui.painter()
+                .rect_filled(rect.shrink(0.35), 0., C::from_rgb(r, g, b));
+        }
+    });
+}

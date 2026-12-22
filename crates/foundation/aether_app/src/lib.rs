@@ -1,3 +1,4 @@
+pub mod skybox;
 use bevy::asset::{AssetMetaCheck, AssetPlugin};
 use bevy::prelude::*;
 use bevy::window::{PresentMode, WindowResolution};
@@ -31,6 +32,7 @@ impl Plugin for AetherAppPlugin {
                     }),
                     ..default()
                 }),
-        );
+        )
+        .add_systems(PreUpdate, skybox::prepare);
     }
 }

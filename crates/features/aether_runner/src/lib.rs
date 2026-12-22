@@ -1,21 +1,13 @@
-use std::time::Duration;
-
-use bevy::{
-    animation::{AnimatedBy, AnimationTargetId},
-    asset::RenderAssetUsages,
-    image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
-    input::touch::Touches,
-    prelude::*,
-    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
-};
-
-const CHARACTER: &str = "characters/kaykit/Knight.glb";
+use bevy::{input::touch::Touches, prelude::*};
+mod explorer;
+mod islands;
+mod pendulum;
 const LANE_WIDTH: f32 = 2.6;
 const LANE_COUNT: i32 = 3;
-const PATH_WIDTH: f32 = LANE_WIDTH * LANE_COUNT as f32 + 0.8;
+
 const RUN_SPEED: f32 = 9.0;
-const GROUND_Y: f32 = 0.72;
-const ISLAND_GROUND_Y: f32 = 0.44;
+const GROUND_Y: f32 = 0.5;
+
 const JUMP_SPEED: f32 = 10.0;
 const GRAVITY: f32 = 20.0;
 const GLIDE_SPEED: f32 = 12.0;
@@ -26,7 +18,7 @@ const ROPE_RANGE: f32 = 15.0;
 const ROPE_GRAVITY: f32 = 18.0;
 const ROPE_DRAG: f32 = 0.18;
 const ROUTE_LENGTH: f32 = 238.0;
-const SEGMENT_LENGTH: f32 = 2.0;
+
 const KNOT_DISTANCE: f32 = 24.0;
 
 // Authored control points for a Catmull-Rom spline. Z progresses forward while X
@@ -37,11 +29,11 @@ const SPLINE_X: [f32; 13] = [
 
 // Each tuple is one island's supported path interval. The spaces are real void.
 const ISLAND_SPANS: [(f32, f32); 6] = [
-    (0.0, 39.0),
-    (47.0, 78.0),
-    (86.0, 120.0),
-    (129.0, 164.0),
-    (173.0, 207.0),
+    (0.0, 41.0),
+    (47.0, 80.0),
+    (86.0, 123.0),
+    (129.0, 167.0),
+    (173.0, 210.0),
     (216.0, ROUTE_LENGTH),
 ];
 
@@ -49,9 +41,12 @@ pub struct RunnerPlugin;
 
 impl Plugin for RunnerPlugin {
     fn build(&self, app: &mut App) {
-        app.register_type::<AnimationPlayer>()
-            .register_type::<AnimationTargetId>()
-            .register_type::<AnimatedBy>()
+        app.add_plugins(aether_voxels::wind::WindPlugin)
+            .add_systems(
+                PostUpdate,
+                aether_voxels::filtering::filter_voxel_textures
+                    .after(bevy::asset::AssetEventSystems),
+            )
             .init_resource::<ActorIntent>()
             .init_resource::<SwipeGesture>()
             .add_systems(Startup, setup)
@@ -63,8 +58,11 @@ impl Plugin for RunnerPlugin {
                     sync_rope_visual,
                     sync_glider_visual,
                     follow_actor,
-                    start_character_animation,
-                    update_character_animation,
+                    explorer::animate,
+                    explorer::simulate_cape,
+                    islands::sway,
+                    pendulum::swing,
+                    islands::collect,
                 )
                     .chain(),
             );
@@ -119,52 +117,18 @@ struct RopeAnchor {
 #[derive(Component)]
 struct RopeVisual;
 
-/// Collision surface for a playable island. Decorative background islands do
-/// not receive this component and can never catch a failed jump.
-#[derive(Component)]
-struct IslandFloor {
-    center: Vec2,
-    radius: f32,
-    height: f32,
-}
-
-#[derive(Resource)]
-struct CharacterAnimations {
-    graph: Handle<AnimationGraph>,
-    run: AnimationNodeIndex,
-    jump: AnimationNodeIndex,
-}
-
-#[derive(Resource, Default)]
-struct AnimationState {
-    jumping: bool,
-}
-
 fn setup(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut images: ResMut<Assets<Image>>,
-    mut graphs: ResMut<Assets<AnimationGraph>>,
 ) {
     commands.insert_resource(ClearColor(Color::srgb(0.18, 0.32, 0.48)));
     commands.insert_resource(GlobalAmbientLight {
         color: Color::srgb(0.72, 0.82, 1.0),
-        brightness: 1_200.0,
+        brightness: 510.0,
         ..default()
     });
-
-    let (graph, nodes) = AnimationGraph::from_clips([
-        asset_server.load(GltfAssetLabel::Animation(48).from_asset(CHARACTER)),
-        asset_server.load(GltfAssetLabel::Animation(38).from_asset(CHARACTER)),
-    ]);
-    commands.insert_resource(CharacterAnimations {
-        graph: graphs.add(graph),
-        run: nodes[0],
-        jump: nodes[1],
-    });
-    commands.init_resource::<AnimationState>();
 
     let actor = commands
         .spawn((
@@ -182,29 +146,7 @@ fn setup(
             Visibility::default(),
         ))
         .id();
-    commands.entity(actor).with_child((
-        SceneRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset(CHARACTER))),
-        Transform::from_rotation(Quat::from_rotation_y(std::f32::consts::PI)),
-    ));
-    let glider_mesh = meshes.add(Cuboid::new(2.45, 0.12, 0.72));
-    let glider_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.92, 0.28, 0.16),
-        metallic: 0.08,
-        perceptual_roughness: 0.7,
-        ..default()
-    });
-    commands.entity(actor).with_children(|parent| {
-        for side in [-1.0_f32, 1.0] {
-            parent.spawn((
-                GliderVisual,
-                Mesh3d(glider_mesh.clone()),
-                MeshMaterial3d(glider_material.clone()),
-                Transform::from_xyz(side * 1.12, 2.75, 0.12)
-                    .with_rotation(Quat::from_rotation_z(side * -0.14)),
-                Visibility::Hidden,
-            ));
-        }
-    });
+    explorer::spawn(&mut commands, actor, &mut meshes, &mut materials);
     commands.spawn((
         RopeVisual,
         Mesh3d(meshes.add(Cylinder::new(0.055, 1.0).mesh().resolution(8))),
@@ -223,7 +165,7 @@ fn setup(
         emissive: LinearRgba::rgb(5.0, 2.0, 0.15),
         ..default()
     });
-    for distance in [43.0, 82.0, 124.5, 168.5, 211.5] {
+    for distance in ISLAND_SPANS.windows(2).map(|p| (p[0].1 + p[1].0) * 0.5) {
         let (position, _) = sample_route(distance);
         let height = 10.0;
         commands.spawn((
@@ -237,298 +179,30 @@ fn setup(
     let (start, _) = sample_route(3.0);
     commands.spawn((
         RunnerCamera,
+        aether_app::skybox::CloudSky::load(&asset_server),
         Camera3d::default(),
+        DistanceFog {
+            color: Color::srgb(0.64, 0.77, 0.96),
+            falloff: FogFalloff::Linear {
+                start: 22.,
+                end: 102.,
+            },
+            ..default()
+        },
         Transform::from_translation(start + Vec3::new(0.0, 5.0, 9.0))
             .looking_at(start + Vec3::new(0.0, 1.0, -7.0), Vec3::Y),
     ));
     commands.spawn((
         DirectionalLight {
-            illuminance: 18_000.0,
+            illuminance: 10_500.0,
             shadows_enabled: true,
             ..default()
         },
         Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.9, -0.45, 0.0)),
     ));
 
-    spawn_route(&mut commands, &mut meshes, &mut materials, &mut images);
-
-    commands.spawn((
-        Text::new(
-            "ISLAND RUN  •  ← → steer  •  SPACE jump/glide  •  hold F or E to swing, release to launch",
-        ),
-        TextFont {
-            font_size: 22.0,
-            ..default()
-        },
-        TextColor(Color::WHITE),
-        Node {
-            position_type: PositionType::Absolute,
-            top: px(24),
-            left: px(24),
-            ..default()
-        },
-    ));
-}
-
-fn spawn_route(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    images: &mut Assets<Image>,
-) {
-    let (albedo, normal) = procedural_dirt_textures(images);
-    let path_material = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(albedo),
-        normal_map_texture: Some(normal),
-        perceptual_roughness: 0.93,
-        ..default()
-    });
-    let earth_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.23, 0.13, 0.075),
-        perceptual_roughness: 1.0,
-        ..default()
-    });
-    let grass_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.22, 0.43, 0.19),
-        perceptual_roughness: 0.96,
-        ..default()
-    });
-    let trunk_material = materials.add(Color::srgb(0.24, 0.12, 0.055));
-    let leaf_material = materials.add(Color::srgb(0.08, 0.31, 0.15));
-
-    let path_mesh = meshes.add(Cuboid::new(PATH_WIDTH, 0.3, SEGMENT_LENGTH + 0.18));
-    let island_mesh = meshes.add(Cylinder::new(1.0, 1.0).mesh().resolution(12));
-    let trunk_mesh = meshes.add(Cylinder::new(0.22, 1.8).mesh().resolution(8));
-    let crown_mesh = meshes.add(Cone::new(1.25, 3.0).mesh().resolution(9));
-
-    for &(start, end) in &ISLAND_SPANS {
-        let mut distance = start + SEGMENT_LENGTH * 0.5;
-        while distance < end - SEGMENT_LENGTH * 0.35 {
-            let (position, tangent) = sample_route(distance);
-            commands.spawn((
-                Mesh3d(path_mesh.clone()),
-                MeshMaterial3d(path_material.clone()),
-                Transform::from_translation(position + Vec3::Y * 0.3)
-                    .with_rotation(route_rotation(tangent)),
-            ));
-            distance += SEGMENT_LENGTH;
-        }
-
-        let mut island_distance = start + 4.0;
-        while island_distance < end - 2.0 {
-            let (position, _) = sample_route(island_distance);
-            let wobble = hash01(island_distance as u32 * 17);
-            let radius = 6.4 + wobble * 1.8;
-            commands.spawn((
-                Mesh3d(island_mesh.clone()),
-                MeshMaterial3d(earth_material.clone()),
-                Transform::from_translation(position - Vec3::Y * 0.55).with_scale(Vec3::new(
-                    radius,
-                    1.45 + wobble * 0.5,
-                    radius,
-                )),
-            ));
-            commands.spawn((
-                Mesh3d(island_mesh.clone()),
-                MeshMaterial3d(grass_material.clone()),
-                Transform::from_translation(position + Vec3::Y * 0.06).with_scale(Vec3::new(
-                    radius * 0.96,
-                    0.22,
-                    radius * 0.96,
-                )),
-                IslandFloor {
-                    center: Vec2::new(position.x, position.z),
-                    radius: radius * 0.96,
-                    height: ISLAND_GROUND_Y,
-                },
-            ));
-            island_distance += 7.0;
-        }
-
-        let mut tree_distance = start + 7.0;
-        let mut tree_index = (start as u32) + 1;
-        while tree_distance < end - 4.0 {
-            let (center, tangent) = sample_route(tree_distance);
-            let right = route_right(tangent);
-            let side = if tree_index.is_multiple_of(2) {
-                -1.0
-            } else {
-                1.0
-            };
-            let offset = side * (PATH_WIDTH * 0.5 + 2.0 + hash01(tree_index * 31) * 1.8);
-            let tree_position = center + right * offset;
-            commands.spawn((
-                Mesh3d(trunk_mesh.clone()),
-                MeshMaterial3d(trunk_material.clone()),
-                Transform::from_translation(tree_position + Vec3::Y * 1.0),
-            ));
-            commands.spawn((
-                Mesh3d(crown_mesh.clone()),
-                MeshMaterial3d(leaf_material.clone()),
-                Transform::from_translation(tree_position + Vec3::Y * 3.25)
-                    .with_scale(Vec3::splat(0.85 + hash01(tree_index) * 0.35)),
-            ));
-            tree_index += 1;
-            tree_distance += 8.5 + hash01(tree_index * 13) * 3.0;
-        }
-    }
-
-    spawn_background_islands(
-        commands,
-        &island_mesh,
-        &trunk_mesh,
-        &crown_mesh,
-        &earth_material,
-        &grass_material,
-        &trunk_material,
-        &leaf_material,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_background_islands(
-    commands: &mut Commands,
-    island_mesh: &Handle<Mesh>,
-    trunk_mesh: &Handle<Mesh>,
-    crown_mesh: &Handle<Mesh>,
-    earth_material: &Handle<StandardMaterial>,
-    grass_material: &Handle<StandardMaterial>,
-    trunk_material: &Handle<StandardMaterial>,
-    leaf_material: &Handle<StandardMaterial>,
-) {
-    // distance along route, lateral displacement, vertical displacement, radius
-    const FIELD: [(f32, f32, f32, f32); 14] = [
-        (18.0, -31.0, -6.0, 7.0),
-        (31.0, 38.0, 8.0, 10.0),
-        (48.0, -47.0, 4.0, 12.0),
-        (62.0, 29.0, -10.0, 7.5),
-        (79.0, 52.0, 13.0, 9.0),
-        (96.0, -35.0, -2.0, 8.5),
-        (112.0, 43.0, -7.0, 13.0),
-        (128.0, -55.0, 11.0, 8.0),
-        (145.0, 32.0, 5.0, 6.5),
-        (162.0, -39.0, -11.0, 11.0),
-        (179.0, 53.0, 1.0, 9.0),
-        (195.0, -30.0, 14.0, 7.0),
-        (213.0, 40.0, -5.0, 12.0),
-        (229.0, -48.0, 7.0, 9.5),
-    ];
-
-    for (index, &(distance, lateral, height, radius)) in FIELD.iter().enumerate() {
-        let (route_center, tangent) = sample_route(distance);
-        let center = route_center + route_right(tangent) * lateral + Vec3::Y * height;
-        commands.spawn((
-            Mesh3d(island_mesh.clone()),
-            MeshMaterial3d(earth_material.clone()),
-            Transform::from_translation(center - Vec3::Y * 0.7).with_scale(Vec3::new(
-                radius,
-                2.2 + radius * 0.08,
-                radius * 0.82,
-            )),
-        ));
-        commands.spawn((
-            Mesh3d(island_mesh.clone()),
-            MeshMaterial3d(grass_material.clone()),
-            Transform::from_translation(center + Vec3::Y * 0.05).with_scale(Vec3::new(
-                radius * 0.96,
-                0.25,
-                radius * 0.78,
-            )),
-        ));
-
-        // A little distant silhouette detail without turning these into routes.
-        let tree_count = 1 + index % 3;
-        for tree in 0..tree_count {
-            let angle = (index as f32 * 2.17 + tree as f32 * 2.4).sin_cos();
-            let tree_position =
-                center + Vec3::new(angle.1, 0.0, angle.0) * (radius * (0.25 + tree as f32 * 0.18));
-            commands.spawn((
-                Mesh3d(trunk_mesh.clone()),
-                MeshMaterial3d(trunk_material.clone()),
-                Transform::from_translation(tree_position + Vec3::Y * 1.0),
-            ));
-            commands.spawn((
-                Mesh3d(crown_mesh.clone()),
-                MeshMaterial3d(leaf_material.clone()),
-                Transform::from_translation(tree_position + Vec3::Y * 3.2)
-                    .with_scale(Vec3::splat(0.8 + hash01((index * 7 + tree) as u32) * 0.3)),
-            ));
-        }
-    }
-}
-
-fn procedural_dirt_textures(images: &mut Assets<Image>) -> (Handle<Image>, Handle<Image>) {
-    const SIZE: u32 = 256;
-    let mut color = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    let mut normal = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let noise = layered_noise(x, y);
-            let grain = ((noise - 0.5) * 42.0) as i16;
-            let mut rgb = [142_i16 + grain, 91 + grain / 2, 48 + grain / 3];
-            let u = x as f32 / SIZE as f32;
-            let lane_line = (u - 1.0 / 3.0).abs() < 0.012 || (u - 2.0 / 3.0).abs() < 0.012;
-            if lane_line {
-                rgb = [226, 204, 143];
-            }
-            color.extend(rgb.map(|v| v.clamp(0, 255) as u8));
-            color.push(255);
-
-            let left = layered_noise(x.saturating_sub(1), y);
-            let right = layered_noise((x + 1).min(SIZE - 1), y);
-            let down = layered_noise(x, y.saturating_sub(1));
-            let up = layered_noise(x, (y + 1).min(SIZE - 1));
-            let nx = ((left - right) * 95.0 + 128.0).clamp(0.0, 255.0) as u8;
-            let ny = ((down - up) * 95.0 + 128.0).clamp(0.0, 255.0) as u8;
-            normal.extend([nx, ny, 250, 255]);
-        }
-    }
-    let descriptor = Extent3d {
-        width: SIZE,
-        height: SIZE,
-        depth_or_array_layers: 1,
-    };
-    let sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::Repeat,
-        address_mode_v: ImageAddressMode::Repeat,
-        mag_filter: ImageFilterMode::Linear,
-        min_filter: ImageFilterMode::Linear,
-        ..default()
-    });
-    let mut albedo = Image::new(
-        descriptor,
-        TextureDimension::D2,
-        color,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
-    );
-    albedo.sampler = sampler.clone();
-    let mut bump = Image::new(
-        descriptor,
-        TextureDimension::D2,
-        normal,
-        TextureFormat::Rgba8Unorm,
-        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
-    );
-    bump.sampler = sampler;
-    (images.add(albedo), images.add(bump))
-}
-
-fn layered_noise(x: u32, y: u32) -> f32 {
-    let fine = hash01(x.wrapping_mul(1_597_334_677) ^ y.wrapping_mul(3_812_015_801));
-    let medium = hash01((x / 5).wrapping_mul(747_796_405) ^ (y / 5).wrapping_mul(2_891_336_453));
-    let broad = hash01((x / 19).wrapping_mul(277_803_737) ^ (y / 19).wrapping_mul(1_443_059_021));
-    fine * 0.28 + medium * 0.42 + broad * 0.30
-}
-
-fn hash01(mut value: u32) -> f32 {
-    value ^= value >> 16;
-    value = value.wrapping_mul(0x7feb_352d);
-    value ^= value >> 15;
-    value = value.wrapping_mul(0x846c_a68b);
-    value ^= value >> 16;
-    value as f32 / u32::MAX as f32
+    islands::spawn(&mut commands, &mut meshes, &mut materials, &asset_server);
+    pendulum::spawn(&mut commands, &mut meshes, &mut materials, &asset_server);
 }
 
 fn sample_route(distance: f32) -> (Vec3, Vec3) {
@@ -557,33 +231,15 @@ fn sample_route(distance: f32) -> (Vec3, Vec3) {
     (position, tangent)
 }
 
-fn route_right(tangent: Vec3) -> Vec3 {
-    Vec3::new(-tangent.z, 0.0, tangent.x).normalize_or_zero()
-}
-
 fn route_rotation(tangent: Vec3) -> Quat {
-    // The imported character's corrected local forward is -Z. Rotate that axis
-    // onto the spline tangent so it keeps facing into every bend.
     Quat::from_rotation_y((-tangent.x).atan2(-tangent.z))
 }
 
-fn floor_height(distance: f32, position: Vec3, floors: &Query<&IslandFloor>) -> Option<f32> {
-    // The raised dirt path is its own support surface.
-    if ISLAND_SPANS
+fn floor_height(distance: f32) -> Option<f32> {
+    ISLAND_SPANS
         .iter()
-        .any(|&(start, end)| distance >= start && distance <= end)
-    {
-        return Some(GROUND_Y);
-    }
-
-    // Outside the path, collide against the actual circular island pieces.
-    // These centers/radii are copied directly from the rendered grass discs.
-    let horizontal = Vec2::new(position.x, position.z);
-    floors
-        .iter()
-        .filter(|floor| horizontal.distance_squared(floor.center) <= floor.radius * floor.radius)
-        .map(|floor| floor.height)
-        .max_by(f32::total_cmp)
+        .any(|&(a, b)| distance >= a - 0.5 && distance <= b + 0.5)
+        .then_some(GROUND_Y)
 }
 
 fn read_local_input(
@@ -623,7 +279,7 @@ fn read_local_input(
 fn drive_actor(
     time: Res<Time>,
     intent: Res<ActorIntent>,
-    floors: Query<&IslandFloor>,
+    hazards: Query<&pendulum::Swing>,
     anchors: Query<&RopeAnchor>,
     mut actors: Query<(&mut RunnerActor, &mut Transform)>,
 ) {
@@ -659,10 +315,7 @@ fn drive_actor(
                 actor.gliding = false;
             }
         }
-        if intent.jump_pressed
-            && !actor.airborne
-            && floor_height(actor.distance, transform.translation, &floors).is_some()
-        {
+        if intent.jump_pressed && !actor.airborne && floor_height(actor.distance).is_some() {
             actor.airborne = true;
             actor.vertical_speed = JUMP_SPEED;
         } else if intent.jump_pressed && actor.airborne {
@@ -694,12 +347,12 @@ fn drive_actor(
             * (12.0 * time.delta_secs()).min(1.0);
 
         let (center, tangent) = sample_route(actor.distance);
-        let horizontal = center + route_right(tangent) * actor.lane_offset;
+        let horizontal = center + Vec3::X * actor.lane_offset;
         transform.translation.x = horizontal.x;
         transform.translation.z = horizontal.z;
         transform.rotation = route_rotation(tangent);
 
-        let landing_height = floor_height(actor.distance, transform.translation, &floors);
+        let landing_height = floor_height(actor.distance);
         if let Some(height) = landing_height
             && let Some(rope) = actor.rope
             && transform.translation.y <= height
@@ -714,14 +367,15 @@ fn drive_actor(
         }
         if landing_height.is_none() && !actor.airborne {
             actor.airborne = true;
-            actor.vertical_speed = 0.0;
+            // Automatic takeoff keeps all five crossings playable on touch.
+            actor.vertical_speed = JUMP_SPEED;
         } else if let Some(height) = landing_height
             && !actor.airborne
         {
-            // Follow the small step between the island turf and raised path.
             transform.translation.y = height;
         }
         if actor.airborne && actor.rope.is_none() {
+            let previous_y = transform.translation.y;
             if actor.gliding {
                 actor.vertical_speed = (actor.vertical_speed - GLIDE_GRAVITY * time.delta_secs())
                     .max(-GLIDE_MAX_FALL_SPEED);
@@ -731,6 +385,7 @@ fn drive_actor(
             transform.translation.y += actor.vertical_speed * time.delta_secs();
             if let Some(height) = landing_height
                 && transform.translation.y <= height
+                && previous_y >= height
                 && actor.vertical_speed <= 0.0
             {
                 transform.translation.y = height;
@@ -740,8 +395,21 @@ fn drive_actor(
                 actor.forward_speed = actor.forward_speed.max(RUN_SPEED);
             }
         }
-        if transform.translation.y < -12.0 || actor.distance >= ROUTE_LENGTH - 1.0 {
-            actor.distance = 3.0;
+        let finished = actor.distance >= ROUTE_LENGTH - 1.;
+        if finished
+            || transform.translation.y < -12.
+            || hazards.iter().any(|h| h.hits(transform.translation))
+        {
+            actor.distance = if finished {
+                3.
+            } else {
+                ISLAND_SPANS
+                    .iter()
+                    .rev()
+                    .find(|&&(a, _)| actor.distance >= a)
+                    .map_or(0., |p| p.0)
+                    + 2.
+            };
             actor.lane = 0;
             actor.lane_offset = 0.0;
             actor.vertical_speed = 0.0;
@@ -814,49 +482,62 @@ fn follow_actor(
         return;
     };
     let (_, tangent) = sample_route(actor.distance);
-    let desired = transform.translation - tangent * 9.0 + Vec3::Y * 4.7;
-    let focus = transform.translation + tangent * 8.0 + Vec3::Y * 1.1;
+    let desired = transform.translation - tangent * 6.7 + Vec3::Y * 3.6;
+    let focus = transform.translation + tangent * 7.0 - Vec3::Y * 0.65;
     for mut camera in &mut cameras {
-        camera.translation = camera.translation.lerp(desired, 0.1);
+        camera.translation = desired;
         camera.look_at(focus, Vec3::Y);
     }
 }
 
-fn start_character_animation(
-    mut commands: Commands,
-    animations: Res<CharacterAnimations>,
-    mut players: Query<(Entity, &mut AnimationPlayer), Added<AnimationPlayer>>,
-) {
-    for (entity, mut player) in &mut players {
-        let mut transitions = AnimationTransitions::new();
-        transitions
-            .play(&mut player, animations.run, Duration::ZERO)
-            .repeat();
-        commands
-            .entity(entity)
-            .insert((AnimationGraphHandle(animations.graph.clone()), transitions));
-    }
-}
-
-fn update_character_animation(
-    actors: Query<&RunnerActor>,
-    animations: Res<CharacterAnimations>,
-    mut state: ResMut<AnimationState>,
-    mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
-) {
-    let Ok(actor) = actors.single() else { return };
-    if actor.airborne == state.jumping {
-        return;
-    }
-    state.jumping = actor.airborne;
-    for (mut player, mut transitions) in &mut players {
-        let clip = if actor.airborne {
-            animations.jump
-        } else {
-            animations.run
-        };
-        transitions
-            .play(&mut player, clip, Duration::from_millis(90))
-            .repeat();
+#[test]
+fn automatic_jumps_cross_each_gap_and_land_on_turf() {
+    for hz in [4., 30., 60.] {
+        let mut app = App::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1. / hz));
+        app.insert_resource(time)
+            .init_resource::<ActorIntent>()
+            .add_systems(Update, drive_actor);
+        let id = app
+            .world_mut()
+            .spawn((
+                RunnerActor {
+                    distance: 3.,
+                    lane: 0,
+                    lane_offset: 0.,
+                    vertical_speed: 0.,
+                    airborne: false,
+                    gliding: false,
+                    forward_speed: RUN_SPEED,
+                    rope: None,
+                },
+                Transform::from_xyz(0., GROUND_Y, -3.),
+            ))
+            .id();
+        let mut jumps = 0;
+        let mut last = 3.;
+        let mut flying = false;
+        for _ in 0..(hz * 28.) as usize {
+            app.update();
+            let e = app.world().entity(id);
+            let a = e.get::<RunnerActor>().unwrap();
+            let p = e.get::<Transform>().unwrap().translation;
+            assert!(p.y >= GROUND_Y - 0.01);
+            if a.distance < last {
+                assert!(last > 234.);
+                break;
+            }
+            if !flying && a.airborne {
+                jumps += 1;
+            }
+            if flying && !a.airborne {
+                assert!(a.distance >= ISLAND_SPANS[jumps].0 - 0.5);
+            }
+            last = a.distance;
+            flying = a.airborne;
+        }
+        assert_eq!(jumps, 5);
+        assert!(!flying);
     }
 }

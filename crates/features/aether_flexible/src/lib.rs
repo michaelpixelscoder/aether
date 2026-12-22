@@ -196,9 +196,12 @@ impl FlexibleGraph {
             integrate_nodes_parallel(&mut self.nodes, accelerations, velocity_scale, sub_dt_sq);
 
             // XPBD multipliers are per-substep.
-            self.constraints.par_iter_mut().for_each(|constraint| {
-                constraint.distance.lambda = 0.0;
-            });
+            self.constraints
+                .par_iter_mut()
+                .with_min_len(512)
+                .for_each(|constraint| {
+                    constraint.distance.lambda = 0.0;
+                });
 
             for _ in 0..config.iterations {
                 for color in &self.solver_cache.colors {
@@ -214,21 +217,24 @@ impl FlexibleGraph {
             // Most cloth constraints never break. Avoiding the distance/sqrt in
             // that common case is a significant saving on large sheets.
             let nodes = &self.nodes;
-            self.constraints.par_iter_mut().for_each(|constraint| {
-                let distance = &mut constraint.distance;
-                if distance.broken || !distance.breaking_strain.is_finite() {
-                    return;
-                }
+            self.constraints
+                .par_iter_mut()
+                .with_min_len(512)
+                .for_each(|constraint| {
+                    let distance = &mut constraint.distance;
+                    if distance.broken || !distance.breaking_strain.is_finite() {
+                        return;
+                    }
 
-                let a = nodes[distance.a].position;
-                let b = nodes[distance.b].position;
-                let length = (a - b).length();
-                let strain = (length - distance.rest_length) / distance.rest_length;
+                    let a = nodes[distance.a].position;
+                    let b = nodes[distance.b].position;
+                    let length = (a - b).length();
+                    let strain = (length - distance.rest_length) / distance.rest_length;
 
-                if strain > distance.breaking_strain {
-                    distance.broken = true;
-                }
-            });
+                    if strain > distance.breaking_strain {
+                        distance.broken = true;
+                    }
+                });
         }
     }
 

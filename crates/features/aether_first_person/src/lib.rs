@@ -7,8 +7,8 @@ pub struct FirstPersonPlugin;
 pub struct FirstPersonPlayer {
     pub speed: f32,
     pub mouse_sensitivity: f32,
-    pitch: f32,
-    yaw: f32,
+    pub pitch: f32,
+    pub yaw: f32,
 }
 
 impl Default for FirstPersonPlayer {
