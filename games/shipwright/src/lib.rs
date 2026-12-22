@@ -7,6 +7,7 @@ mod library;
 mod objects;
 mod rig;
 mod studio;
+mod water;
 use aether_voxels::{BlockKind, terrain};
 use objects::{Body, Selection};
 
@@ -60,6 +61,7 @@ pub fn configure(app: &mut App) {
     .insert_resource(BlueprintStatus::default())
     .insert_resource(DebugState::default())
     .init_resource::<harbor::Scenes>()
+    .init_resource::<water::Water>()
     .init_resource::<objects::EditViews>()
     .add_systems(Startup, (setup, objects::spawn))
     .add_systems(
@@ -76,6 +78,7 @@ pub fn configure(app: &mut App) {
             orbit_camera,
             update_hover,
             edit_voxels,
+            water::update,
             harbor::load,
             sync_voxel_scene,
             studio::lighting,

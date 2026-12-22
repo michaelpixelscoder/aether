@@ -159,6 +159,9 @@ inspired the island.
   face to add a block with the source voxel’s local axis. **Alt + left-click** cycles
   that axis through X, Y and Z. **Shift-click** in Build or hold the right
   mouse button on a voxel for one second in either edit tool to remove it.
+  In the harbor, placed water and foam act as sources: water flows downward
+  first, then spreads over support. Flow loses one tenth of a block per step;
+  falling flow appears as foam and stops when its level reaches zero.
 - **S** activates Select. Click the first voxel, then **Shift-click** a
   second voxel to select a line, or **Shift+Space-click** to select the
   occupied cells in the box between them. **Ctrl-click** toggles membership.

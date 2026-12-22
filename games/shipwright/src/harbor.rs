@@ -325,32 +325,11 @@ impl Island {
                 }
             }
         }
-        // A stepped spring, then an overhanging lip and broken columns of spray.
+        // A stepped spring ending at the island's edge.
         for z in SPRING..=FALL {
             for x in stream(z) - BANK..=stream(z) + BANK {
                 let y = water_level(z);
                 map.put(x, y - 1, z, Water);
-            }
-        }
-        for dx in -BANK..=BANK {
-            let x = stream(FALL) + dx;
-            for y in (-20 + (noise(x, 1) * 6.) as i32)..=9 {
-                let z = FALL + 1 + (9 - y) / 12;
-                let mist = noise(x, y);
-                map.put(
-                    x,
-                    y,
-                    z,
-                    if y == 9 || mist > 0.84 || y < -7 && mist > 0.4 {
-                        Foam
-                    } else {
-                        Water
-                    },
-                );
-                map.put(x, y, z - 1, Water);
-                if y < -5 && mist > 0.68 {
-                    map.put(x + dx.signum(), y - 2, z + 1, Foam);
-                }
             }
         }
         for (i, (x, z)) in [(-38, 24), (-26, -13), (28, 5)].into_iter().enumerate() {
@@ -844,7 +823,7 @@ impl Island {
         }
         map
     }
-    fn mesh(&self, world: &VoxelWorld, debug: DebugState) -> Layers {
+    fn mesh(&self, world: &VoxelWorld, debug: DebugState, water: &super::water::Water) -> Layers {
         let mut layers = Layers::default();
         let frames = &mut layers.frames;
         for (index, &k) in self.cells.iter().enumerate() {
@@ -866,7 +845,10 @@ impl Island {
                     0.84 + var * 0.29
                 };
             for n in IVec3::AXES.into_iter().flat_map(|d| [d, -d]) {
-                if !matches!(self.get(p + n), Air | Flower | Leaf) {
+                if !matches!(self.get(p + n), Air | Flower | Leaf)
+                    && !water.flows.contains_key(&(p + n))
+                    && !(water.flows.contains_key(&p) && matches!(self.get(p + n), Water | Foam))
+                {
                     continue;
                 }
                 let v = if n.y != 0 { IVec3::Z } else { IVec3::NEG_Y };
@@ -960,6 +942,19 @@ impl Island {
                     uv,
                     [1.; 4],
                 );
+                if let Some(flow) = water.flows.get(&p) {
+                    let start = batch.positions.len() - 4;
+                    let level = f32::from(flow.level) / 10.;
+                    for vertex in &mut batch.positions[start..] {
+                        if flow.falling {
+                            let width = level.sqrt();
+                            vertex[0] = p.x as f32 + (vertex[0] - p.x as f32) * width;
+                            vertex[2] = p.z as f32 + (vertex[2] - p.z as f32) * width;
+                        } else {
+                            vertex[1] = p.y as f32 - 0.5 + (vertex[1] - (p.y as f32 - 0.5)) * level;
+                        }
+                    }
+                }
                 if turn {
                     let end = batch.uvs.len();
                     batch.uvs[end - 4..].rotate_right(1);
@@ -1043,6 +1038,7 @@ pub(super) fn load(
     mut bodies: Query<(&mut Body, &Transform)>,
     previous: Query<Entity, With<IslandMesh>>,
     debug: Res<DebugState>,
+    water: Res<super::water::Water>,
     mut revision: Local<Option<(u64, u64, bool, bool, bool)>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -1103,7 +1099,7 @@ pub(super) fn load(
     for id in &previous {
         commands.entity(id).despawn();
     }
-    let layers = Island::from_world(island).mesh(island, *debug);
+    let layers = Island::from_world(island).mesh(island, *debug, &water);
     use aether_voxels::wind::Bend;
     let sprays = Bend::tips(&layers.sprays, 0.28);
     let leaves = Bend::canopy(&layers.leaves, 0.13);
@@ -1253,6 +1249,38 @@ mod tests {
         assert!(make(&ship).is_empty());
     }
     #[test]
+    fn flowing_water_geometry_reflects_its_level() {
+        let mut world = VoxelWorld::single(IVec3::ZERO, BlockKind::Foam.into());
+        let mut water = super::super::water::Water::default();
+        water.flows.insert(
+            IVec3::ZERO,
+            super::super::water::Flow {
+                level: 5,
+                falling: true,
+                owner: 1,
+            },
+        );
+        let layers = Island::from_world(&world).mesh(&world, default(), &water);
+        let max_x = layers
+            .water
+            .positions
+            .iter()
+            .map(|p| p[0])
+            .fold(0., f32::max);
+        assert!((max_x - 0.5_f32.sqrt() * 0.5).abs() < 0.0001);
+
+        world.blocks.insert(IVec3::ZERO, BlockKind::Water.into());
+        water.flows.get_mut(&IVec3::ZERO).unwrap().falling = false;
+        let layers = Island::from_world(&world).mesh(&world, default(), &water);
+        let max_y = layers
+            .water
+            .positions
+            .iter()
+            .map(|p| p[1])
+            .fold(-1., f32::max);
+        assert_eq!(max_y, 0.);
+    }
+    #[test]
     fn harbor_has_a_continuous_river_and_both_tree_types() {
         let m = Island::build();
         for z in SPRING..=FALL {
@@ -1298,7 +1326,7 @@ mod tests {
         );
         let reconstructed = Island::from_world(&body.world);
         assert!(m.cells == reconstructed.cells);
-        let layers = reconstructed.mesh(&body.world, default());
+        let layers = reconstructed.mesh(&body.world, default(), &default());
         for b in [
             layers.water,
             layers.lights,
@@ -1309,5 +1337,8 @@ mod tests {
             assert!(!b.positions.is_empty());
             assert_eq!(b.positions.len(), b.colors.len());
         }
+        let mut water = super::super::water::Water::default();
+        water.refresh(&mut body.world, &mut body.editor.tree);
+        assert!(water.flows.iter().any(|(p, f)| p.z > FALL && f.falling));
     }
 }
