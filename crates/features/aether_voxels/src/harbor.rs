@@ -31,7 +31,7 @@ pub fn transform() -> Transform {
     Transform::from_translation(world(Vec3::ZERO)).with_rotation(Quat::from_rotation_y(YAW))
 }
 pub fn world(p: Vec3) -> Vec3 {
-    Quat::from_rotation_y(YAW) * (p - Vec3::X * BERTH)
+    Quat::from_rotation_y(YAW) * (p - Vec3::X * (2. * BERTH))
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
@@ -55,8 +55,8 @@ pub enum Cell {
     Flower,
     Leaf,
 }
-pub const SIZE: IVec3 = IVec3::new(184, 132, 136);
-pub const MIN: IVec3 = IVec3::new(-86, -62, -68);
+pub const SIZE: IVec3 = IVec3::new(368, 264, 272);
+pub const MIN: IVec3 = IVec3::new(-172, -124, -136);
 // Keep the familiar workshop shortcuts for timber, stone, grass and dirt.
 pub const PALETTE: [BlockKind; 16] = [
     BlockKind::WoodenPlank,
@@ -92,7 +92,9 @@ pub fn position(index: usize) -> IVec3 {
 
 pub fn island() -> (VoxelWorld<Block>, Layout) {
     let mut blocks = std::collections::HashMap::new();
-    let Island { cells, tree, .. } = Island::build();
+    let Island {
+        cells, mut tree, ..
+    } = Island::build();
     for (i, k) in cells.into_iter().enumerate() {
         if k == Air {
             continue;
@@ -105,9 +107,10 @@ pub fn island() -> (VoxelWorld<Block>, Layout) {
         };
         blocks.insert(position(i), Block { kind, axis });
     }
+    tree.owners = crate::subdivide(tree.owners);
     (
         VoxelWorld {
-            blocks,
+            blocks: crate::subdivide(blocks),
             revision: 1,
         },
         tree,
@@ -887,6 +890,8 @@ pub fn cloudrunner() -> (VoxelWorld<Block>, Layout) {
         put(11, 23, s * 4, Brass, X);
         put(7, 9, s * 9, Brass, Y);
     }
+    world.blocks = crate::subdivide(world.blocks);
+    t.owners = crate::subdivide(t.owners);
     (world, t)
 }
 
@@ -905,7 +910,8 @@ pub fn sail_tile(h: i32, z: i32) -> (f32, [u8; 3]) {
 
     (belly, color)
 }
-pub fn rigging(mut line: impl FnMut(&str, Vec3, Vec3, f32)) {
+pub fn rigging(mut emit: impl FnMut(&str, Vec3, Vec3, f32)) {
+    let mut line = |name: &str, a: Vec3, b: Vec3, sag: f32| emit(name, a * 2., b * 2., sag * 2.);
     line(
         "Forestay",
         Vec3::new(-3., 46., 0.),
@@ -948,7 +954,9 @@ pub fn anvil() -> Vec<(IVec3, Block)> {
         }
     }
 
-    cells
+    crate::subdivide(cells.into_iter().collect())
+        .into_iter()
+        .collect()
 }
 
 pub fn moorings(
@@ -963,12 +971,12 @@ pub fn moorings(
     ] {
         let Some(&target) = ship
             .keys()
-            .min_by_key(|p| ((**p - rail.as_ivec3()).length_squared(), p.x, p.y, p.z))
+            .min_by_key(|p| ((**p - rail.as_ivec3() * 2).length_squared(), p.x, p.y, p.z))
         else {
             continue;
         };
         let rail = target.as_vec3();
-        let a = Vec3::new(PIER_END as f32, 12., z as f32);
+        let a = 2. * Vec3::new(PIER_END as f32, 12., z as f32);
         let b = island_pose.rotation.inverse()
             * (ship_pose.transform_point(rail) - island_pose.translation);
         if a.distance(b) > 0.01 {

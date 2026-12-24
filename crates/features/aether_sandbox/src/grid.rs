@@ -71,7 +71,7 @@ impl Grid {
         parts
     }
 }
-pub const SPAWN: Vec3 = Vec3::new(65., 12.13, 0.);
+pub const SPAWN: Vec3 = Vec3::new(130., 21.5 + super::movement::STAND, 0.);
 #[derive(Component)]
 pub struct Cloudrunner;
 #[derive(Component)]
@@ -108,7 +108,7 @@ pub fn harbor(commands: &mut Commands) {
             cells: harbor::anvil().into_iter().collect(),
             source: IVec3::ZERO,
         },
-        pose * Transform::from_xyz(-11., 10., 4.),
+        pose * Transform::from_xyz(-22., 20., 8.),
     ));
 }
 #[cfg(test)]

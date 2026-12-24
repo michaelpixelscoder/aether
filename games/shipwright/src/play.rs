@@ -149,7 +149,7 @@ pub(super) fn transition(
     let mut local = if scenes.island {
         aether_sandbox::grid::SPAWN
     } else {
-        Vec3::new(0., 11.12, 3.)
+        Vec3::new(0., 19.5 + aether_sandbox::movement::STAND, 6.)
     };
     // A custom blueprint may have no deck at the default spawn.
     let below = local.round().as_ivec3();
@@ -165,16 +165,15 @@ pub(super) fn transition(
         .filter(|(_, b)| !water::liquid(b))
         .min_by_key(|(cell, _)| (**cell - below).length_squared())
     {
-        local = cell.as_vec3() + Vec3::Y * 2.12;
+        local = cell.as_vec3() + Vec3::Y * (0.5 + aether_sandbox::movement::STAND);
     }
     // Prefer the pier or deck, moving up if it has been built over.
     for _ in 0..128 {
-        if !(0..=1).any(|i| {
-            body.world
-                .blocks
-                .get(&(local.round().as_ivec3() - IVec3::Y * i))
-                .is_some_and(|b| !water::liquid(b))
-        }) {
+        if !aether_sandbox::movement::intersects_grid(
+            local,
+            aether_sandbox::movement::STAND,
+            &body.world.blocks,
+        ) {
             break;
         }
         local.y += 1.;

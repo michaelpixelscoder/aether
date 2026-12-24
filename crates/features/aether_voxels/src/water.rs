@@ -76,7 +76,9 @@ impl Water {
             }
 
             let below = p + IVec3::NEG_Y;
-            if !inside(below) {
+            // A fall that reaches a pool has already joined it. Spreading
+            // from the air above it would flood the banks of two-cell steps.
+            if !inside(below) || (flow.falling && source_set.contains(&below)) {
                 continue;
             }
             let can_fall = !source_set.contains(&below)
@@ -127,8 +129,8 @@ impl Water {
         }
     }
 }
-const BLOCK_CM: usize = 50;
-const TILES: usize = BLOCK_CM / 10;
+use crate::BLOCK_CM;
+const TILES: usize = BLOCK_CM / 5;
 const THICKNESS: f32 = 1.6 / BLOCK_CM as f32;
 const STEP: f32 = 1. / TILES as f32;
 const SIDES: [IVec3; 4] = [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z];
@@ -285,7 +287,7 @@ impl Patch {
         });
         let [a, b, c, d] = heights;
         // Steeper runs need more rows to cover the same horizontal distance
-        // without stretching the 10 cm plates.
+        // without stretching the 5 cm plates.
         let rows = |s: f32| ((1. + s * s).sqrt() / STEP).round() as usize;
         Self {
             heights,
@@ -872,8 +874,9 @@ pub fn update<F: bevy::ecs::query::QueryFilter>(
         };
         if let Layer::Mist(points) = &mut *layer {
             let local = pose.rotation.inverse();
-            let wind = local * Vec3::new(-1., 0., 0.35).normalize() * wind_speed;
-            let gravity = local * Vec3::NEG_Y * gravity_strength;
+            let wind =
+                local * Vec3::new(-1., 0., 0.35).normalize() * wind_speed * crate::BLOCKS_PER_METRE;
+            let gravity = local * Vec3::NEG_Y * gravity_strength * crate::BLOCKS_PER_METRE;
             for p in points {
                 if t < p.arrival {
                     continue;
@@ -940,7 +943,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn partial_surface_moves_as_rigid_ten_centimeter_squares() {
+    fn partial_surface_moves_as_rigid_five_centimeter_squares() {
         let mut water = Water::default();
         water.flows.insert(
             IVec3::ZERO,
@@ -978,7 +981,7 @@ mod tests {
             assert!((a + c - b - d).length() < 1e-5);
             assert!((b - a).dot(d - a).abs() < 1e-5);
             for edge in [b - a, d - a] {
-                assert!((edge.length() * BLOCK_CM as f32 - 10.).abs() < 1e-5);
+                assert!((edge.length() * BLOCK_CM as f32 - 5.).abs() < 1e-5);
             }
         }
     }

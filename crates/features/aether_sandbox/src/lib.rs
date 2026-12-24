@@ -54,7 +54,7 @@ pub struct Build {
     slot: usize,
     inventory: bool,
     active: bool,
-    focus: Option<BlockKind>,
+    focus: Option<(BlockKind, IVec3)>,
     count: usize,
     objects: usize,
     mode: &'static str,
@@ -172,7 +172,7 @@ pub fn edit(
                 t.rotation.inverse() * (cam.translation - t.translation),
                 t.rotation.inverse() * *cam.forward(),
                 &g.cells,
-                8.,
+                8. * aether_voxels::BLOCKS_PER_METRE,
                 |b| !place || !aether_voxels::water::liquid(b),
             )
             .map(|(d, h)| (d, id, h))
@@ -185,7 +185,7 @@ pub fn edit(
     let (_, g, tr) = bodies.get(id).unwrap();
     let p = h.cell;
     let block = g.cells[&h.cell];
-    build.focus = Some(block.kind);
+    build.focus = Some((block.kind, p));
     build.count = g.cells.len();
     marker.0.translation = tr.transform_point(p.as_vec3());
     marker.0.rotation = tr.rotation;

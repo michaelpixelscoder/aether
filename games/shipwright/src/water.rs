@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(water.flows[&(IVec3::NEG_Y * 2)].level, 30);
         assert!(!water.flows.contains_key(&IVec3::X));
 
-        let bottom = IVec3::new(0, -62, 0);
+        let bottom = IVec3::new(0, harbor::MIN.y, 0);
         let mut world = VoxelWorld::single(bottom, BlockKind::Water.into());
         let mut water = Water::default();
         water.refresh(&mut world, &mut tree);

@@ -2,6 +2,12 @@
 
 A Bevy workspace for the game described in `BRIEF.md`. Gameplay capabilities live in reusable library crates; executable games only compose plugins and add scenario-specific setup.
 
+## Voxel coordinates
+
+One block is 25 cm on each side. Shipwright and Sandbox show the local integer coordinates of block centres. Four steps along any axis cover one metre. Faces sit half a unit from the centre. The workshop grid marks every block and highlights metre intervals.
+
+The harbour and ship generators expand each original 50 cm cell at `p` into eight cells from `2p` through `2p + (1, 1, 1)`. The starter library already contains 25 cm cells. Runner keeps route distances and physics in metres and converts its terrain to four cells per metre before meshing and water simulation.
+
 ## Prerequisites
 
 - Current stable Rust, including the `wasm32-unknown-unknown` target

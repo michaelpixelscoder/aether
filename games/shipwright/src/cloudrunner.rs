@@ -1,4 +1,4 @@
-//! Cloudrunner in body coordinates. The bow points down X, deck height is 9.
+//! Cloudrunner in body coordinates. The bow points down X, deck top layer is 19.
 #[cfg(test)]
 use super::BlockKind::*;
 use super::VoxelWorld;
@@ -11,8 +11,8 @@ pub(super) fn build() -> (VoxelWorld, super::hierarchy::Tree) {
     t.attach("Running rigging", Part::default(), true);
     let group = t.focus;
     let mut sail = Part::span(
-        Vec3::new(-6., 38., -17.),
-        Vec3::new(-6., 38., 17.),
+        Vec3::new(-12., 76., -34.),
+        Vec3::new(-12., 76., 34.),
         Pattern::new(35, 23),
     );
     // Tie both hems to the yards and cut extra cloth for a curved belly.
@@ -22,6 +22,7 @@ pub(super) fn build() -> (VoxelWorld, super::hierarchy::Tree) {
             let i = ((h + 11) * 35 + z + 17) as usize;
             let node = &mut sail.graph.nodes[i];
             (node.position.z, cloth.tiles[i].color) = aether_voxels::harbor::sail_tile(h, z);
+            node.position.z *= 2.;
             if h.abs() == 11 {
                 node.inverse_mass = 0.;
             }
@@ -42,7 +43,7 @@ pub(super) fn build() -> (VoxelWorld, super::hierarchy::Tree) {
     t.select(0);
     let mut anvil = Part {
         dynamic: true,
-        pose: Transform::from_xyz(-11., 10., 4.),
+        pose: Transform::from_xyz(-22., 20., 8.),
         ..default()
     };
     anvil.voxels = aether_voxels::harbor::anvil();

@@ -150,7 +150,7 @@ impl OrbitCamera {
             hi = hi.max(p);
         }
         self.center = transform.transform_point((lo + hi).as_vec3() * 0.5);
-        self.radius = ((hi - lo).as_vec3().length() * 1.46).clamp(12., 300.);
+        self.radius = ((hi - lo).as_vec3().length() * 1.46).clamp(12., 600.);
         self.target_radius = self.radius;
     }
 }

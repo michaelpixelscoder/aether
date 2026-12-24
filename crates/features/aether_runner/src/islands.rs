@@ -6,6 +6,16 @@ use aether_voxels::{
     wind::{Bend, Wind},
 };
 type Land = HashMap<IVec3, Block>;
+
+// The course spline, physics and HUD use metres. Each integer sample
+// describes a metre-wide cube centred on that point.
+fn course_grid(samples: Land) -> Land {
+    aether_voxels::subdivide(aether_voxels::subdivide(samples))
+}
+fn course_pose() -> Transform {
+    let edge = aether_voxels::BLOCK_METRES;
+    Transform::from_translation(Vec3::splat((edge - 1.) * 0.5)).with_scale(Vec3::splat(edge))
+}
 use super::*;
 use aether_voxels::{greedy_mesh, surface::SurfaceBatch};
 use std::collections::HashMap;
@@ -177,6 +187,7 @@ fn crossing(land: &mut Land, mid: i32, index: usize) -> aether_voxels::water::Wa
             }
         }
     }
+    *land = course_grid(std::mem::take(land));
     let mut state = aether_voxels::water::Water::default();
     state.solve(land, |_| 1, |_| true, -10.);
     state
@@ -216,7 +227,7 @@ pub(super) fn spawn(
                 let mut entity = cmd.spawn((
                     Mesh3d(m.clone()),
                     MeshMaterial3d(atlas.clone()),
-                    Transform::from_translation(p).with_scale(Vec3::splat(size)),
+                    Transform::from_translation(p).with_scale(Vec3::splat(size * 0.5)),
                 ));
                 if i == 1 {
                     entity.insert(Crown);
@@ -229,10 +240,11 @@ pub(super) fn spawn(
         let mut cells = island(a as i32, b as i32, i);
         let mid = crossing_center(i, a, b);
         let state = crossing(&mut cells, mid, i);
-        let parent = cmd.spawn((Transform::IDENTITY, Visibility::Inherited)).id();
+        let parent = cmd.spawn((course_pose(), Visibility::Inherited)).id();
         aether_voxels::water::Sheet::from_grid(&cells, &state)
             .spawn(cmd, parent, meshes, materials, &maps, River);
         cmd.spawn((
+            course_pose(),
             Mesh3d(meshes.add(terrain::textured(terrain::surfaces(&cells, false).faces))),
             MeshMaterial3d(atlas.clone()),
         ));
@@ -344,7 +356,9 @@ pub(super) fn spawn(
             }
         }
     }
-    let satellite = meshes.add(terrain::textured(terrain::surfaces(&rock, false).faces));
+    let satellite = meshes.add(terrain::textured(
+        terrain::surfaces(&course_grid(rock), false).faces,
+    ));
     for d in (0..295).step_by(12) {
         let n = hash(d, 4);
         let pos = Vec3::new(
@@ -356,7 +370,7 @@ pub(super) fn spawn(
         cmd.spawn((
             Mesh3d(satellite.clone()),
             MeshMaterial3d(atlas.clone()),
-            Transform::from_translation(pos).with_scale(Vec3::splat(size)),
+            Transform::from_translation(pos).with_scale(Vec3::splat(size)) * course_pose(),
         ));
         plant_at(cmd, 1, pos + Vec3::new(-3., 0.6, -1.) * size, 0.4 * size);
     }
@@ -445,7 +459,11 @@ fn crossings_keep_lanes_dry_and_have_two_falls() {
         for d in mid - 4..=mid + 4 {
             let lane = sample_route(d as f32).0.x.round() as i32;
             for x in -3..=3 {
-                let p = IVec3::new(lane + x, 0, -d);
+                let p = IVec3::new(lane + x, 0, -d) * 4 + IVec3::Y * 3;
+                assert_eq!(
+                    course_pose().transform_point(p.as_vec3() + Vec3::Y * 0.5).y,
+                    GROUND_Y
+                );
                 assert!(
                     land.get(&p)
                         .is_some_and(|b| !aether_voxels::water::liquid(b))

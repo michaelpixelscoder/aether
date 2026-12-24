@@ -1,7 +1,9 @@
 use super::*;
+use aether_voxels::BLOCKS_PER_METRE as B;
 use bevy::input::mouse::MouseMotion;
 #[derive(Component, Default, Clone)]
 pub struct Motion {
+    // Velocity is in m/s. Eye height and tether endpoints are in grid units.
     velocity: Vec3,
     flying: bool,
     grounded: bool,
@@ -9,11 +11,36 @@ pub struct Motion {
     pub eye: f32,
     pub tether: Option<(Vec3, f32)>,
 }
-const STAND: f32 = 1.62;
+
+pub const STAND: f32 = 1.62 * B;
+const RADIUS: f32 = 0.29 * B;
+const HEAD: f32 = 0.18 * B;
 
 pub fn overlaps(camera: Vec3, eye: f32, cell: IVec3) -> bool {
     let delta = camera - cell.as_vec3();
-    delta.x.abs() < 0.79 && delta.z.abs() < 0.79 && delta.y < eye + 0.4999 && delta.y > -0.68
+    delta.x.abs() < (0.5 + RADIUS)
+        && delta.z.abs() < (0.5 + RADIUS)
+        && delta.y < eye + 0.4999
+        && delta.y > -(0.5 + HEAD)
+}
+pub fn intersects_grid(p: Vec3, height: f32, cells: &grid::Cells) -> bool {
+    let lo = (p - Vec3::new(RADIUS, height, RADIUS)).round().as_ivec3();
+    let hi = (p + Vec3::new(RADIUS, HEAD, RADIUS)).round().as_ivec3();
+    for x in lo.x..=hi.x {
+        for y in lo.y..=hi.y {
+            for z in lo.z..=hi.z {
+                let cell = IVec3::new(x, y, z);
+                if overlaps(p, height, cell)
+                    && cells
+                        .get(&cell)
+                        .is_some_and(|b| !aether_voxels::water::liquid(b))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 fn blocked(
     p: Vec3,
@@ -22,20 +49,8 @@ fn blocked(
 ) -> bool {
     for (g, t) in bodies.iter() {
         let p = t.rotation.inverse() * (p - t.translation);
-        let base = p.round().as_ivec3();
-        for x in -1..=1 {
-            for y in -2..=1 {
-                for z in -1..=1 {
-                    let c = base + IVec3::new(x, y, z);
-                    if overlaps(p, height, c)
-                        && g.cells
-                            .get(&c)
-                            .is_some_and(|b| !aether_voxels::water::liquid(b))
-                    {
-                        return true;
-                    }
-                }
-            }
+        if intersects_grid(p, height, &g.cells) {
+            return true;
         }
     }
     false
@@ -105,7 +120,7 @@ pub fn drive(
                     t.rotation.inverse() * (tr.translation - t.translation),
                     t.rotation.inverse() * *tr.forward(),
                     &g.cells,
-                    36.,
+                    36. * B,
                     |b| !aether_voxels::water::liquid(b),
                 )
             })
@@ -122,7 +137,7 @@ pub fn drive(
     }
     let crouch = held(KeyCode::ShiftLeft);
     let run = held(KeyCode::ControlLeft) || held(KeyCode::KeyR);
-    let height = if crouch && !m.flying { 1.08 } else { STAND };
+    let height = if crouch && !m.flying { 1.08 * B } else { STAND };
     let raised = tr.translation + Vec3::Y * (height - m.eye);
     if !blocked(raised, height, &bodies) {
         tr.translation = raised;
@@ -144,7 +159,7 @@ pub fn drive(
         "Walk"
     };
     let dt = time.delta_secs().min(0.12);
-    let steps = (dt * 120.).ceil().max(1.) as usize;
+    let steps = (dt * 120. * B).ceil().max(1.) as usize;
     let step = dt / steps as f32;
     for _ in 0..steps {
         if m.flying {
@@ -153,12 +168,12 @@ pub fn drive(
         } else {
             m.velocity.y = (m.velocity.y - 22. * step).max(if glide { -2.4 } else { -30. });
             if let Some((point, length)) = &mut m.tether {
-                *length = (*length - step * 4.).max(2.);
+                *length = (*length - step * 4. * B).max(2. * B);
                 let radial = (tr.translation - *point).normalize_or_zero();
                 m.velocity += input * step * 10.;
                 let excess = tr.translation.distance(*point) - *length;
                 if excess > 0. {
-                    let pull = (m.velocity.dot(radial) + excess * 12.).max(0.);
+                    let pull = (m.velocity.dot(radial) + excess / B * 12.).max(0.);
                     m.velocity -= radial * pull;
                 }
             } else {
@@ -185,7 +200,7 @@ pub fn drive(
         m.velocity = m.velocity.clamp_length_max(32.);
         for i in [0, 2, 1] {
             let mut next = tr.translation;
-            next[i] += m.velocity[i] * step;
+            next[i] += m.velocity[i] * step * B;
             if blocked(next, m.eye, &bodies) {
                 if i == 1 && m.velocity.y < 0. {
                     m.grounded = true;
@@ -198,7 +213,7 @@ pub fn drive(
             }
         }
     }
-    if tr.translation.y < -42. {
+    if tr.translation.y < -84. {
         tr.translation = b.spawn;
         *m = Motion {
             eye: STAND,
@@ -277,7 +292,7 @@ fn standing_jumping_and_gliding_land_on_the_same_floor() {
         .spawn((
             FirstPersonPlayer::default(),
             Motion::default(),
-            Transform::from_xyz(0., 2.12, 6.),
+            Transform::from_xyz(0., 0.5 + STAND, 6.),
         ))
         .id();
     app.update();
@@ -293,7 +308,7 @@ fn standing_jumping_and_gliding_land_on_the_same_floor() {
         app.update();
     }
     assert_eq!(app.world().resource::<Build>().mode, "Glide");
-    assert!(app.world().get::<Transform>(id).unwrap().translation.y > 3.);
+    assert!(app.world().get::<Transform>(id).unwrap().translation.y > STAND + B);
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
         .release(KeyCode::Space);
@@ -301,5 +316,7 @@ fn standing_jumping_and_gliding_land_on_the_same_floor() {
         app.update();
     }
     assert!(app.world().get::<Motion>(id).unwrap().grounded);
-    assert!((app.world().get::<Transform>(id).unwrap().translation.y - 2.12).abs() < 0.001);
+    assert!(
+        (app.world().get::<Transform>(id).unwrap().translation.y - (0.5 + STAND)).abs() < 0.001
+    );
 }

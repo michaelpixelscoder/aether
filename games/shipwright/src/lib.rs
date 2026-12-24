@@ -314,9 +314,9 @@ fn setup(
             OrbitCamera {
                 yaw: -0.63,
                 pitch: -0.135,
-                radius: 117.0,
-                target_radius: 117.0,
-                center: Vec3::new(-3., 21.5, 0.),
+                radius: 234.0,
+                target_radius: 234.0,
+                center: Vec3::new(-6., 43., 0.),
             },
         ))
         .with_child((
@@ -358,7 +358,13 @@ fn setup(
     });
     commands.spawn((
         harbor::WorkshopOnly,
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(42.0, 42.0))),
+        Mesh3d(
+            meshes.add(
+                Plane3d::default()
+                    .mesh()
+                    .size(GRID_WIDTH as f32, GRID_WIDTH as f32),
+            ),
+        ),
         MeshMaterial3d(grid_material),
         Transform::from_xyz(0.0, -0.505, 0.0),
     ));
@@ -394,14 +400,18 @@ fn setup(
     ));
 }
 
+const GRID_WIDTH: u32 = 160;
 fn make_grid_texture() -> Image {
-    const SIZE: u32 = 512;
-    const CELL: u32 = 32;
+    const CELL: u32 = 8;
+    const SIZE: u32 = GRID_WIDTH * CELL;
+    const METRE: u32 = CELL * aether_voxels::BLOCKS_PER_METRE as u32;
+    // The plane is centred on cell zero. Lines go between block centres.
+    let line = |pixel: u32, spacing: u32| (pixel + CELL / 2) % spacing;
     let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
     for y in 0..SIZE {
         for x in 0..SIZE {
-            let major = x % (CELL * 5) < 2 || y % (CELL * 5) < 2;
-            let minor = x % CELL < 1 || y % CELL < 1;
+            let major = line(x, METRE) < 2 || line(y, METRE) < 2;
+            let minor = line(x, CELL) == 0 || line(y, CELL) == 0;
             let rgba = if major {
                 [157, 214, 240, 170]
             } else if minor {
@@ -473,8 +483,19 @@ fn serialize_blueprint(world: &VoxelWorld) -> Result<Vec<u8>, String> {
             blueprint_index(*kind),
         ]);
     }
+    // SIZE and XYZI only encode local offsets. Keep the editing origin
+    // in an optional chunk so even-width models round trip without drift.
+    let origin = min
+        .to_array()
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
     let mut children = Vec::new();
-    for (id, content) in [(b"SIZE", size_chunk), (b"XYZI", xyzi_chunk)] {
+    for (id, content) in [
+        (b"SIZE", size_chunk),
+        (b"XYZI", xyzi_chunk),
+        (b"AORG", origin),
+    ] {
         children.extend(id);
         write_u32(&mut children, content.len() as u32);
         write_u32(&mut children, 0);
@@ -515,6 +536,7 @@ fn parse_blueprint(bytes: &[u8]) -> Result<HashMap<IVec3, Block>, String> {
         .min(bytes.len());
     let mut size = None;
     let mut voxels = None;
+    let mut origin = None;
     while offset < end {
         let id = bytes
             .get(offset..offset + 4)
@@ -535,6 +557,17 @@ fn parse_blueprint(bytes: &[u8]) -> Result<HashMap<IVec3, Block>, String> {
                 read_u32(content, &mut cursor)? as i32,
                 read_u32(content, &mut cursor)? as i32,
             ));
+        } else if id == b"AORG" && content.len() == 12 {
+            let mut cursor = 0;
+            let p = IVec3::new(
+                read_u32(content, &mut cursor)? as i32,
+                read_u32(content, &mut cursor)? as i32,
+                read_u32(content, &mut cursor)? as i32,
+            );
+            if p.min_element() < -100000 || p.max_element() > 100000 {
+                return Err("Invalid blueprint origin".into());
+            }
+            origin = Some(p);
         } else if id == b"XYZI" && content.len() >= 4 {
             let mut cursor = 0;
             let count = read_u32(content, &mut cursor)? as usize;
@@ -554,11 +587,8 @@ fn parse_blueprint(bytes: &[u8]) -> Result<HashMap<IVec3, Block>, String> {
     }
     let mut blocks = HashMap::new();
     for voxel in voxels.chunks_exact(4) {
-        let cell = IVec3::new(
-            voxel[0] as i32 - size.x / 2,
-            voxel[1] as i32,
-            voxel[2] as i32 - size.z / 2,
-        );
+        let cell = origin.unwrap_or(IVec3::new(-size.x / 2, 0, -size.z / 2))
+            + IVec3::new(voxel[0] as i32, voxel[1] as i32, voxel[2] as i32);
         blocks.insert(cell, blueprint_block(voxel[3]));
     }
     if blocks.is_empty() {
@@ -685,7 +715,7 @@ fn orbit_camera(
             let distance = if debug.samples { 30. } else { orbit.radius };
             let near = (distance * 0.001).clamp(0.002, 0.5);
             // Keep the surrounding harbor visible even when framing a small part.
-            let far = distance * 2. + 475.;
+            let far = distance * 2. + 950.;
             if lens.near != near || lens.far != far {
                 lens.near = near;
                 lens.far = far;
@@ -1611,7 +1641,7 @@ mod tests {
         let mut world = new_ship_world();
         let original = world.blocks.clone();
         let mut editor = EditorState::default();
-        let cell = IVec3::new(-6, 9, 3);
+        let cell = IVec3::new(-12, 18, 6);
         apply_click(
             &mut world,
             &mut editor,

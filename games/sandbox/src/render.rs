@@ -315,6 +315,9 @@ fn rigging() -> (SurfaceBatch, SurfaceBatch) {
     }
     let mut ropes = SurfaceBatch::default();
     harbor::rigging(|_, a, b, sag| line(&mut ropes, a, b, sag));
+    for p in &mut sail.positions {
+        *p = p.map(|x| x * 2.);
+    }
     (sail, ropes)
 }
 fn line(ropes: &mut SurfaceBatch, a: Vec3, b: Vec3, sag: f32) {
@@ -362,7 +365,7 @@ pub fn moorings(
     }
     let mut batch = SurfaceBatch::default();
     for (a, b) in aether_voxels::harbor::moorings(&ship.cells, &pose, &island) {
-        line(&mut batch, a, b, 1.5);
+        line(&mut batch, a, b, 3.);
     }
     if !batch.positions.is_empty() {
         cmd.spawn((

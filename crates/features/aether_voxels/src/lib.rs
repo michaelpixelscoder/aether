@@ -12,6 +12,37 @@ use std::{collections::HashMap, hash::Hash};
 
 use bevy::prelude::*;
 
+/// Editable coordinates count block centers. Physics distances in metres
+/// are converted at the simulation boundary.
+pub const BLOCK_CM: usize = 25;
+pub const BLOCK_METRES: f32 = BLOCK_CM as f32 / 100.;
+pub const BLOCKS_PER_METRE: f32 = 1. / BLOCK_METRES;
+
+/// The old 50 cm cell at p occupies 2p through 2p+1, including below zero.
+pub fn subdivide<T: Copy>(cells: HashMap<IVec3, T>) -> HashMap<IVec3, T> {
+    let mut result = HashMap::with_capacity(cells.len() * 8);
+    for (p, value) in cells {
+        for i in 0..8 {
+            result.insert(p * 2 + IVec3::new(i & 1, (i >> 1) & 1, i >> 2), value);
+        }
+    }
+    result
+}
+
+#[test]
+fn half_metre_cells_keep_their_volume_across_zero() {
+    let cells = subdivide(HashMap::from([(IVec3::NEG_X, 1), (IVec3::ZERO, 2)]));
+    assert_eq!(cells.len(), 16);
+    assert_eq!(BLOCKS_PER_METRE, 4.);
+    for x in -2..2 {
+        for y in 0..2 {
+            for z in 0..2 {
+                assert_eq!(cells[&IVec3::new(x, y, z)], if x < 0 { 1 } else { 2 });
+            }
+        }
+    }
+}
+
 /// Upstream voxel data primitives retained for future chunk and meshing adapters.
 pub use voxelize_core as upstream;
 pub use voxelize_mesher as mesher;

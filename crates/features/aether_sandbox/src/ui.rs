@@ -112,7 +112,14 @@ pub fn draw(
                 if b.embedded {
                     ui.colored_label(GOLD, "PLAY    ·    Esc to editor");
                 }
-                if let Some(k) = b.focus {
+                if let Some((k, p)) = b.focus {
+                    ui.monospace(format!(
+                        "X {}   Y {}   Z {}  ·  {} cm/block",
+                        p.x,
+                        p.y,
+                        p.z,
+                        aether_voxels::BLOCK_CM
+                    ));
                     ui.label(format!("{}    ·    {} blocks", k.name(), b.count));
                 }
                 if !b.active && !b.inventory {

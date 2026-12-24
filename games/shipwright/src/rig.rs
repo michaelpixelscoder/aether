@@ -803,8 +803,11 @@ pub fn render(
                 let part = t.nodes[i].part.as_mut().unwrap();
                 part.simulate(
                     frame,
-                    tr.rotation.inverse() * Vec3::NEG_Y * sim.gravity,
-                    tr.rotation.inverse() * wind,
+                    tr.rotation.inverse()
+                        * Vec3::NEG_Y
+                        * sim.gravity
+                        * aether_voxels::BLOCKS_PER_METRE,
+                    tr.rotation.inverse() * wind * aether_voxels::BLOCKS_PER_METRE,
                     solid[i].then_some(&grid),
                     dt,
                 );
@@ -987,7 +990,7 @@ mod dynamics_tests {
             sail.simulate(
                 Transform::IDENTITY,
                 Vec3::ZERO,
-                -Vec3::X * 8.,
+                -Vec3::X * 8. * aether_voxels::BLOCKS_PER_METRE,
                 None,
                 1. / 60.,
             );

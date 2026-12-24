@@ -1062,7 +1062,13 @@ fn details(ui: &mut Ui, body: &mut Body, root: &mut Transform, s: &mut Studio, s
                 format!("{}   ·   {:?} axis", block.kind.name(), block.axis)
             },
         );
-        ui.monospace(format!("X {}   Y {}   Z {}", pos.x, pos.y, pos.z));
+        ui.monospace(format!(
+            "X {}   Y {}   Z {}   ·   {} cm/block",
+            pos.x,
+            pos.y,
+            pos.z,
+            aether_voxels::BLOCK_CM
+        ));
     }
     if editing && !t.picked.is_empty() {
         ui.horizontal_wrapped(|ui| {

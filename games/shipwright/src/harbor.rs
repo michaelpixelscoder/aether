@@ -25,9 +25,9 @@ impl Default for Scenes {
             other_camera: OrbitCamera {
                 yaw: YAW + 0.05,
                 pitch: -0.394,
-                center: world(Vec3::new(34., 3., 0.)),
-                radius: 268.,
-                target_radius: 268.,
+                center: world(Vec3::new(68., 6., 0.)),
+                radius: 536.,
+                target_radius: 536.,
             },
             other_debug: default(),
         }
@@ -442,7 +442,7 @@ fn moorings(
 ) -> Vec<super::rig::Part> {
     aether_voxels::harbor::moorings(&ship.blocks, ship_pose, island_pose)
         .into_iter()
-        .map(|(a, b)| super::rig::Part::line(a, b, 16, 1.5))
+        .map(|(a, b)| super::rig::Part::line(a, b, 32, 3.))
         .collect()
 }
 
@@ -721,7 +721,7 @@ mod tests {
         let make = |ship: &super::VoxelWorld| moorings(ship, &Transform::IDENTITY, &transform());
         let initial = make(&ship);
         assert_eq!(initial.len(), 2);
-        ship.blocks.remove(&IVec3::new(-8, 11, -9)).unwrap();
+        ship.blocks.remove(&IVec3::new(-16, 22, -18)).unwrap();
         let changed = make(&ship);
         assert_ne!(initial[0].pose, changed[0].pose);
         assert_eq!(initial[1].pose, changed[1].pose);
@@ -770,10 +770,13 @@ mod tests {
 
         assert_eq!(
             body.world.blocks.len(),
-            m.cells.iter().filter(|&&k| k != Air).count()
+            8 * m.cells.iter().filter(|&&k| k != Air).count()
         );
         let reconstructed = Island::from_world(&body.world);
-        assert!(m.cells == reconstructed.cells);
+        for (i, &k) in m.cells.iter().enumerate().filter(|(_, k)| **k != Air) {
+            assert_eq!(reconstructed.get(position(i) * 2), k);
+            assert_eq!(reconstructed.get(position(i) * 2 + IVec3::ONE), k);
+        }
         let layers = reconstructed.mesh(&body.world, default(), &default());
         for b in [
             layers.lights,
@@ -789,7 +792,7 @@ mod tests {
         }
         let mut water = super::super::water::Water::default();
         water.refresh(&mut body.world, &mut body.editor.tree);
-        assert!(water.flows.iter().any(|(p, f)| p.z > FALL && f.falling));
+        assert!(water.flows.iter().any(|(p, f)| p.z > FALL * 2 && f.falling));
         for z in SPRING..FALL {
             if water_level(z + 1) < water_level(z) {
                 for x in stream(z) - BANK..=stream(z) + BANK {
@@ -800,7 +803,11 @@ mod tests {
         let leaks: Vec<_> = water
             .flows
             .keys()
-            .filter(|p| p.z >= SPRING && p.z < 0 && (p.x - stream(p.z)).abs() > BANK)
+            .filter(|p| {
+                p.z >= SPRING * 2
+                    && p.z < 0
+                    && (p.x.div_euclid(2) - stream(p.z.div_euclid(2))).abs() > BANK
+            })
             .collect();
         assert!(
             leaks.is_empty(),
