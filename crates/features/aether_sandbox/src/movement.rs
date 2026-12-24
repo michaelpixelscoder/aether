@@ -45,10 +45,22 @@ pub fn drive(
     mut b: ResMut<Build>,
     keys: Res<ButtonInput<KeyCode>>,
     mut motion: MessageReader<MouseMotion>,
+    touches: Res<bevy::input::touch::Touches>,
+    mut touch_events: MessageReader<bevy::input::touch::TouchInput>,
     mut player: Single<(&mut Transform, &mut FirstPersonPlayer, &mut Motion)>,
     bodies: Query<(&Grid, &Transform), Without<FirstPersonPlayer>>,
 ) {
-    let delta = motion.read().map(|m| m.delta).sum::<Vec2>();
+    let mouse_delta = motion.read().map(|m| m.delta).sum::<Vec2>();
+    let touch_moved = touch_events.read().fold(false, |moved, event| {
+        moved || event.phase == bevy::input::touch::TouchPhase::Moved
+    });
+    let delta = if b.touch && touch_moved {
+        touches.iter().map(|touch| touch.delta()).sum()
+    } else if !b.touch {
+        mouse_delta
+    } else {
+        Vec2::ZERO
+    };
     let (tr, ctrl, m) = &mut *player;
     let m = &mut **m;
     if m.eye == 0. {
@@ -197,6 +209,54 @@ pub fn drive(
 }
 
 #[test]
+fn touch_look_only_moves_when_a_finger_moves() {
+    use bevy::input::touch::{TouchInput, TouchPhase, Touches, touch_screen_input_system};
+
+    let mut app = App::new();
+    app.init_resource::<Time>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<Touches>()
+        .insert_resource(Build {
+            active: true,
+            touch: true,
+            ..default()
+        })
+        .add_message::<MouseMotion>()
+        .add_message::<TouchInput>()
+        .add_systems(PreUpdate, touch_screen_input_system)
+        .add_systems(Update, drive);
+    let window = app.world_mut().spawn_empty().id();
+    let player = app
+        .world_mut()
+        .spawn((
+            Transform::default(),
+            FirstPersonPlayer::default(),
+            Motion::default(),
+        ))
+        .id();
+    let event = |phase, position| TouchInput {
+        phase,
+        position,
+        window,
+        force: None,
+        id: 1,
+    };
+    app.world_mut()
+        .write_message(event(TouchPhase::Started, Vec2::ZERO));
+    app.update();
+    app.world_mut()
+        .write_message(event(TouchPhase::Moved, Vec2::new(30., 10.)));
+    app.update();
+    let yaw = app.world().get::<FirstPersonPlayer>(player).unwrap().yaw;
+    assert!(yaw < 0.);
+    app.update();
+    assert_eq!(
+        app.world().get::<FirstPersonPlayer>(player).unwrap().yaw,
+        yaw
+    );
+}
+
+#[test]
 fn standing_jumping_and_gliding_land_on_the_same_floor() {
     let mut app = App::new();
     let mut time = Time::<()>::default();
@@ -207,7 +267,9 @@ fn standing_jumping_and_gliding_land_on_the_same_floor() {
             ..default()
         })
         .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<bevy::input::touch::Touches>()
         .add_message::<MouseMotion>()
+        .add_message::<bevy::input::touch::TouchInput>()
         .add_systems(Update, drive);
     app.world_mut().spawn(grid::meadow());
     let id = app

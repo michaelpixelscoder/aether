@@ -81,7 +81,11 @@ pub fn draw(
                 ui.spacing_mut().item_spacing = vec2(4., 6.);
                 ui.horizontal(|ui| {
                     ui.colored_label(GOLD, b.slots[b.slot].name());
-                    ui.label(format!("   /   {}    ·    E   Inventory", b.mode));
+                    ui.label(if b.touch {
+                        format!("   /   {}", b.mode)
+                    } else {
+                        format!("   /   {}    ·    E   Inventory", b.mode)
+                    });
                 });
                 ui.horizontal(|ui| {
                     for i in 0..9 {
@@ -117,6 +121,8 @@ pub fn draw(
                     } else {
                         "Click to look around    ·    Esc to release"
                     });
+                } else if b.active && b.touch {
+                    ui.label("Drag to look   ·   Use buttons to build");
                 } else if b.active {
                     ui.label("LMB remove   /   RMB place   /   MMB pick");
                 }
@@ -130,11 +136,15 @@ pub fn draw(
                     ui.horizontal(|ui| {
                         ui.heading("Block inventory");
                         ui.colored_label(GOLD, format!("   Slot {}", b.slot + 1));
-                        if ui.button("Close  E").clicked() {
+                        if !b.touch && ui.button("Close  E").clicked() {
                             b.inventory = false;
                         }
                     });
-                    ui.label("Choose a slot with 1–9, then click a block to assign it.");
+                    ui.label(if b.touch {
+                        "Tap a slot, then a block. Use Inventory to close."
+                    } else {
+                        "Choose a slot with 1–9, then click a block to assign it."
+                    });
                     ui.add_space(6.);
                     let columns = ((screen.width() - 32.) / 90.).floor().clamp(3., 7.) as usize;
                     let w = ((screen.width() - 32.) / columns as f32 - 8.).clamp(32., 82.);

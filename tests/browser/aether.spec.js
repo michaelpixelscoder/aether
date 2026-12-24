@@ -39,3 +39,54 @@ test("web lobby opens Aether Shipwright", async ({ page }) => {
   await page.waitForTimeout(5000);
   expect(errors).toEqual([]);
 });
+
+test.describe("mobile controls", () => {
+  test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+
+  for (const game of ["runner", "sandbox"]) {
+    test(`${game} controls work in portrait and landscape`, async ({ page }) => {
+      await page.route("**/lobby_web_bg.wasm", route => route.fulfill({ body: "" }));
+      await page.route("**/lobby_web.js", route => route.fulfill({
+        contentType: "text/javascript",
+        body: "export default async function() {} export function start_game() {}",
+      }));
+      await page.route("**/assets/**", route => route.fulfill({ body: "" }));
+      await page.goto(`http://127.0.0.1:8080/game/${game}/`);
+      const controls = page.locator("#touch-controls");
+      await expect(controls).toBeVisible();
+      const canvas = page.locator("#aether-canvas");
+      await canvas.evaluate(element => {
+        window.controlEvents = [];
+        for (const type of ["keydown", "keyup"]) {
+          element.addEventListener(type, event => window.controlEvents.push(`${event.type}:${event.code}`));
+        }
+      });
+
+      const button = controls.getByRole("button", { name: game === "runner" ? "Steer left" : "Move forward" });
+      await button.tap();
+      const code = game === "runner" ? "ArrowLeft" : "KeyW";
+      expect(await page.evaluate(() => window.controlEvents)).toContain(`keydown:${code}`);
+      expect(await page.evaluate(() => window.controlEvents)).toContain(`keyup:${code}`);
+
+      if (game === "sandbox") {
+        const inventory = controls.getByRole("button", { name: "Inventory" });
+        await inventory.tap();
+        await expect(button).toBeHidden();
+        await inventory.tap();
+        await expect(button).toBeVisible();
+      }
+
+      await page.setViewportSize({ width: 320, height: 640 });
+      const padBox = await controls.locator(".touch-pad").boundingBox();
+      const actionsBox = await controls.locator(".touch-actions").boundingBox();
+      expect(padBox.x + padBox.width).toBeLessThanOrEqual(actionsBox.x);
+      await page.setViewportSize({ width: 844, height: 390 });
+      await expect(button).toBeVisible();
+      const box = await button.boundingBox();
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.y + box.height).toBeLessThanOrEqual(390);
+      await button.tap();
+      await expect(page.getByRole("link", { name: "Lobby" })).toBeVisible();
+    });
+  }
+});
