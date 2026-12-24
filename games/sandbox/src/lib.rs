@@ -21,6 +21,7 @@ pub fn configure(app: &mut App) {
     })
     .add_plugins((EguiPlugin::default(), WindPlugin))
     .init_resource::<Build>()
+    .add_systems(Update, aether_voxels::water::animate.after(render::rebuild))
     .add_systems(Startup, setup)
     .add_systems(
         Update,
@@ -29,6 +30,7 @@ pub fn configure(app: &mut App) {
             movement::drive,
             edit,
             render::rebuild,
+            render::moorings,
             render::indicators,
         )
             .chain(),
@@ -40,7 +42,7 @@ pub fn configure(app: &mut App) {
     );
 }
 
-const ITEMS: [BlockKind; 18] = [
+const ITEMS: [BlockKind; 27] = [
     Grass,
     Dirt,
     Stone,
@@ -59,6 +61,15 @@ const ITEMS: [BlockKind; 18] = [
     Bush,
     Brass,
     Crystal,
+    Water,
+    Foam,
+    Roof,
+    Plaster,
+    Lantern,
+    Canvas,
+    Rope,
+    Flower,
+    Leaf,
 ];
 #[derive(Resource)]
 struct Build {
@@ -99,11 +110,17 @@ fn setup(
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let mut player = FirstPersonPlayer::default();
-    player.pitch = -0.035;
+    player.pitch = 0.075;
+    player.yaw = -std::f32::consts::FRAC_PI_2;
     commands.spawn((
         Camera3d::default(),
         aether_app::skybox::CloudSky::load(&assets),
-        Transform::from_xyz(0., 2.12, 6.).with_rotation(Quat::from_rotation_x(player.pitch)),
+        Transform::from_translation(grid::SPAWN).with_rotation(Quat::from_euler(
+            EulerRot::YXZ,
+            player.yaw,
+            player.pitch,
+            0.,
+        )),
         player,
         movement::Motion::default(),
     ));
@@ -120,7 +137,7 @@ fn setup(
         color: Color::srgb(0.82, 0.89, 1.),
         ..default()
     });
-    commands.spawn(grid::meadow());
+    grid::harbor(&mut commands);
     render::setup(
         &mut images,
         &mut commands,
@@ -200,11 +217,12 @@ fn edit(
     let hit = bodies
         .iter()
         .filter_map(|(id, g, t)| {
-            aether_voxels::trace_within(
-                cam.translation - t.translation,
-                *cam.forward(),
+            aether_voxels::trace_filtered(
+                t.rotation.inverse() * (cam.translation - t.translation),
+                t.rotation.inverse() * *cam.forward(),
                 &g.cells,
                 8.,
+                |b| !mouse.just_pressed(MouseButton::Right) || !aether_voxels::water::liquid(b),
             )
             .map(|(d, h)| (d, id, h))
         })
@@ -214,21 +232,33 @@ fn edit(
     *marker.1 = Visibility::Hidden;
     let Some((_, id, h)) = hit else { return };
     let (_, g, tr) = bodies.get(id).unwrap();
-    let p = h.cell + tr.translation.as_ivec3();
+    let p = h.cell;
     let block = g.cells[&h.cell];
     build.focus = Some(block.kind);
     build.count = g.cells.len();
-    marker.0.translation = p.as_vec3();
+    marker.0.translation = tr.transform_point(p.as_vec3());
+    marker.0.rotation = tr.rotation;
     *marker.1 = Visibility::Visible;
     if !build.active || build.skip {
         return;
     }
     let occupied = |q: IVec3| {
         bodies.iter().any(|(other, body, t)| {
-            other != id && body.cells.contains_key(&(q - t.translation.as_ivec3()))
+            other != id
+                && body.cells.contains_key(
+                    &(t.rotation.inverse() * (tr.transform_point(q.as_vec3()) - t.translation))
+                        .round()
+                        .as_ivec3(),
+                )
         })
     };
-    let intersects = |q: IVec3| movement::overlaps(cam.translation, motion.eye, q);
+    let intersects = |q: IVec3| {
+        movement::overlaps(
+            tr.rotation.inverse() * (cam.translation - tr.translation),
+            motion.eye,
+            q,
+        )
+    };
     if mouse.just_pressed(MouseButton::Middle) {
         let index = build.slot;
         build.slots[index] = block.kind;
@@ -269,12 +299,13 @@ fn edit(
             h.normal
         };
         if g.cells.keys().any(|c| {
-            let q = *c + tr.translation.as_ivec3() + shift;
+            let q = *c + shift;
             occupied(q) || intersects(q)
         }) {
             return;
         }
-        bodies.get_mut(id).unwrap().2.translation += shift.as_vec3();
+        let delta = tr.rotation * shift.as_vec3();
+        bodies.get_mut(id).unwrap().2.translation += delta;
     }
 }
 pub fn run() {
@@ -344,5 +375,19 @@ fn detached_brick_moves_and_accepts_new_blocks_independently() {
     assert_eq!(
         world.get::<Transform>(ground).unwrap().translation,
         Vec3::ZERO
+    );
+}
+
+#[test]
+fn inventory_is_the_union_of_both_editor_palettes() {
+    use std::collections::HashSet;
+    let items = HashSet::from(ITEMS);
+    assert_eq!(items.len(), ITEMS.len());
+    assert_eq!(
+        items,
+        BlockKind::ALL
+            .into_iter()
+            .chain(aether_voxels::harbor::PALETTE)
+            .collect()
     );
 }

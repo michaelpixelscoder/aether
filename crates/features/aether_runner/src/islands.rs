@@ -103,11 +103,93 @@ fn island(start: i32, end: i32, index: usize) -> Land {
     }
     cells
 }
+
+fn crossing_center(i: usize, a: f32, b: f32) -> i32 {
+    if i == 0 { 15 } else { ((a + b) * 0.5) as i32 }
+}
+
+// Each crossing has an elevated spring, a cut through the island, and an
+// open spillway. The causeway follows the same spline as the player.
+fn crossing(land: &mut Land, mid: i32, index: usize) -> aether_voxels::water::Water {
+    let source_side = if index % 2 == 0 { 1 } else { -1 };
+    let center = sample_route(mid as f32).0.x.round() as i32;
+    let height = 4 + (index % 3) as i32 * 2;
+    let half = [3, 4, 5, 3, 5, 4][index];
+    for dz in -half - 1..=half + 1 {
+        let d = mid + dz;
+        let lane = sample_route(d as f32).0.x.round() as i32;
+        let at = |x: i32, y: i32| IVec3::new(center + x * source_side, y, -d);
+        for x in -12..=13 {
+            for y in -2..=2 {
+                land.remove(&at(x, y));
+            }
+            if x < -8 || x > 12 {
+                continue;
+            }
+            let n = hash(x, d);
+            let bank = dz.abs() > half;
+            let peak = x >= 8 && dz.abs() <= half;
+            let top = if peak {
+                height
+                    + if dz.abs() <= 1 && x < 12 {
+                        -1
+                    } else {
+                        (n % 3) as i32
+                    }
+            } else if bank {
+                0
+            } else {
+                -2
+            };
+            for y in -3 - (n % 3) as i32..=top {
+                let kind = if y == top && peak && top >= height {
+                    Grass
+                } else if y == top && bank {
+                    Path
+                } else {
+                    Stone
+                };
+                land.insert(at(x, y), kind.into());
+            }
+            if bank {
+                continue;
+            }
+            if x < 8 {
+                land.insert(
+                    at(x, -1),
+                    if x == 7 && dz.abs() <= 1 { Foam } else { Water }.into(),
+                );
+                let offset = (at(x, 0).x - lane).abs();
+                if offset <= 3 {
+                    land.insert(
+                        at(x, 0),
+                        match (index % 3, offset) {
+                            (0, 3) | (1, 0..=2) => BrickWall,
+                            (2, 3) => StoneWall,
+                            (2, _) => Stone,
+                            _ => StoneWall,
+                        }
+                        .into(),
+                    );
+                }
+            } else if dz.abs() <= 1 && x < 12 {
+                land.insert(at(x, height), Water.into());
+            }
+        }
+    }
+    let mut state = aether_voxels::water::Water::default();
+    state.solve(land, |_| 1, |_| true, -10.);
+    state
+}
+
+#[derive(Clone, Component)]
+struct River;
 #[derive(Component)]
 pub(super) struct Gem;
 #[derive(Component)]
 pub(super) struct Score(usize);
 pub(super) fn spawn(
+    images: &mut Assets<Image>,
     cmd: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
@@ -142,8 +224,14 @@ pub(super) fn spawn(
             }
         }
     };
+    let maps = aether_voxels::water::Maps::new(images);
     for (i, (a, b)) in ISLAND_SPANS.into_iter().enumerate() {
-        let cells = island(a as i32, b as i32, i);
+        let mut cells = island(a as i32, b as i32, i);
+        let mid = crossing_center(i, a, b);
+        let state = crossing(&mut cells, mid, i);
+        let parent = cmd.spawn((Transform::IDENTITY, Visibility::Inherited)).id();
+        aether_voxels::water::Sheet::from_grid(&cells, &state)
+            .spawn(cmd, parent, meshes, materials, &maps, River);
         cmd.spawn((
             Mesh3d(meshes.add(terrain::textured(terrain::surfaces(&cells, false).faces))),
             MeshMaterial3d(atlas.clone()),
@@ -151,6 +239,9 @@ pub(super) fn spawn(
         // Inset paving chips, grass blades and alpine flowers, batched per island.
         let mut detail = SurfaceBatch::default();
         for d in a as i32..=b as i32 {
+            if (d - mid).abs() <= 6 {
+                continue;
+            }
             let center = sample_route(d as f32).0.round();
             for x in -4i32..=4 {
                 for k in 0..4 {
@@ -198,6 +289,9 @@ pub(super) fn spawn(
             MeshMaterial3d(mat.clone()),
         ));
         for d in (a as i32 + 2..b as i32).step_by(2) {
+            if (d - mid).abs() <= 6 {
+                continue;
+            }
             let pos = sample_route(d as f32).0.round();
             for side in [-1, 1] {
                 let n = hash(side, d);
@@ -338,4 +432,27 @@ pub(super) fn collect(
         "SKYWAY   {index}/6   |   {} crystals   |   {:03} m",
         score.1.0, a.distance as i32
     );
+}
+
+#[test]
+fn crossings_keep_lanes_dry_and_have_two_falls() {
+    for (i, (a, b)) in ISLAND_SPANS.into_iter().enumerate() {
+        let mut land = island(a as i32, b as i32, i);
+        let mid = crossing_center(i, a, b);
+        let state = crossing(&mut land, mid, i);
+        assert!(state.flows.iter().any(|(p, f)| f.falling && p.y > 0));
+        assert!(state.flows.iter().any(|(p, f)| f.falling && p.y < -15));
+        for d in mid - 4..=mid + 4 {
+            let lane = sample_route(d as f32).0.x.round() as i32;
+            for x in -3..=3 {
+                let p = IVec3::new(lane + x, 0, -d);
+                assert!(
+                    land.get(&p)
+                        .is_some_and(|b| !aether_voxels::water::liquid(b))
+                );
+                assert!(!land.contains_key(&(p + IVec3::Y)));
+                assert!(!state.flows.contains_key(&(p + IVec3::Y)));
+            }
+        }
+    }
 }

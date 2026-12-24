@@ -6,19 +6,7 @@ use Cell::*;
 use aether_voxels::detail::Detail;
 use bevy::prelude::*;
 
-const YAW: f32 = -0.74;
-const PIER_END: i32 = 88;
-const BERTH: f32 = PIER_END as f32 + 21.;
-const SPRING: i32 = -39;
-const FALL: i32 = 56;
-const BANK: i32 = 4;
-pub(super) fn transform() -> Transform {
-    Transform::from_translation(world(Vec3::ZERO)).with_rotation(Quat::from_rotation_y(YAW))
-}
-fn world(p: Vec3) -> Vec3 {
-    Quat::from_rotation_y(YAW) * (p - Vec3::X * BERTH)
-}
-
+pub(super) use aether_voxels::harbor::*;
 #[derive(Component)]
 pub(super) struct WorkshopOnly;
 #[derive(Component)]
@@ -90,598 +78,24 @@ pub(super) fn switch_scene(
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Debug)]
-enum Cell {
-    #[default]
-    Air,
-    Rock,
-    Earth,
-    Turf,
-    Path,
-    Water,
-    Foam,
-    Timber,
-    Plank,
-    Roof,
-    Plaster,
-    Light,
-    Bush,
-    Oak,
-    Fir,
-    Flower,
-    Leaf,
-}
-const SIZE: IVec3 = IVec3::new(184, 132, 136);
-const MIN: IVec3 = IVec3::new(-86, -62, -68);
-// Keep the familiar workshop shortcuts for timber, stone, grass and dirt.
-pub(super) const PALETTE: [BlockKind; 16] = [
-    BlockKind::WoodenPlank,
-    BlockKind::Stone,
-    BlockKind::Grass,
-    BlockKind::Path,
-    BlockKind::Water,
-    BlockKind::Dirt,
-    BlockKind::Roof,
-    BlockKind::Plaster,
-    BlockKind::Trunk,
-    BlockKind::Oak,
-    BlockKind::Fir,
-    BlockKind::Bush,
-    BlockKind::Flower,
-    BlockKind::Leaf,
-    BlockKind::Foam,
-    BlockKind::Lantern,
-];
-const CELLS: [Cell; 16] = [
-    Plank, Rock, Turf, Path, Water, Earth, Roof, Plaster, Timber, Oak, Fir, Bush, Flower, Leaf,
-    Foam, Light,
-];
-
-pub(super) fn inside(p: IVec3) -> bool {
-    let q = p - MIN;
-    q.cmpge(IVec3::ZERO).all() && q.cmplt(SIZE).all()
-}
-fn position(index: usize) -> IVec3 {
-    let i = index as i32;
-    MIN + IVec3::new(i % SIZE.x, i / (SIZE.x * SIZE.z), (i / SIZE.x) % SIZE.z)
-}
-
 pub(super) fn body() -> Body {
-    let mut blocks = std::collections::HashMap::new();
-    let Island { cells, tree, .. } = Island::build();
-    for (i, k) in cells.into_iter().enumerate() {
-        if k == Air {
-            continue;
-        }
-        let kind = PALETTE[CELLS.iter().position(|&cell| cell == k).unwrap()];
-        let axis = if k == Timber {
-            super::GrainAxis::Y
-        } else {
-            super::GrainAxis::X
-        };
-        blocks.insert(position(i), super::Block { kind, axis });
-    }
+    let (world, layout) = island();
     Body {
-        world: VoxelWorld {
-            blocks,
-            revision: 1,
-        },
+        world,
         editor: super::EditorState {
-            tree,
+            tree: layout.into(),
             material: BlockKind::Grass,
             ..default()
         },
-
         palette: &PALETTE,
     }
 }
-
-struct Island {
-    cells: Vec<Cell>,
-    tree: super::hierarchy::Tree,
-    // Zero disables ownership tagging when reconstructing the render grid.
-    owner: usize,
-    part: Option<(Cell, usize)>,
-    river: usize,
-    trail: usize,
-}
-impl Island {
-    fn empty() -> Self {
-        Self {
-            cells: vec![Air; SIZE.element_product() as usize],
-            tree: default(),
-            owner: 0,
-            part: None,
-            river: 0,
-            trail: 0,
-        }
-    }
-    fn index(p: IVec3) -> usize {
-        let q = p - MIN;
-        debug_assert!(q.cmpge(IVec3::ZERO).all() && q.cmplt(SIZE).all(), "{p}");
-        (q.x + SIZE.x * (q.z + SIZE.z * q.y)) as usize
-    }
-    fn put(&mut self, x: i32, y: i32, z: i32, k: Cell) {
-        let p = IVec3::new(x, y, z);
-        self.cells[Self::index(p)] = k;
-        if self.owner != 0 {
-            let id = if self.owner == 1 {
-                match k {
-                    Water | Foam => self.river,
-                    Path => self.trail,
-                    _ => 1,
-                }
-            } else if let Some((cell, id)) = self.part
-                && cell == k
-            {
-                id
-            } else {
-                self.owner
-            };
-            if id != 1 {
-                self.tree.owners.insert(p, id);
-            }
-        }
-    }
-    fn get(&self, p: IVec3) -> Cell {
-        if !inside(p) {
-            return Air;
-        }
-        self.cells[Self::index(p)]
-    }
-    fn ground(&self, x: i32, z: i32) -> i32 {
-        (0..=65)
-            .rev()
-            .find(|&y| matches!(self.get(IVec3::new(x, y, z)), Turf | Rock | Path))
-            .unwrap_or(9)
-    }
-    fn build() -> Self {
-        let mut map = Self::empty();
-        map.tree = super::hierarchy::Tree::new("Harbor Island", "Ground");
-        map.river = map.tree.add(0, "River", false);
-        map.trail = map.tree.add(0, "Path", false);
-        map.owner = 1;
-        for z in -61i32..=61 {
-            let river = stream(z);
-            for x in -78i32..=78 {
-                let (a, b) = (x as f32, z as f32);
-                let r = ((a / 72.).powi(2) + (b / 56.).powi(2)).sqrt()
-                    + 0.028 * (a * 0.16 + b * 0.15).sin()
-                    + 0.024 * (b * 0.22 - a * 0.19).cos();
-                let dist = (x - river).abs();
-                let channel = (SPRING..=FALL).contains(&z) && dist <= BANK;
-                if r > 1. && !(channel && z >= FALL - 6) {
-                    continue;
-                }
-                let rough = noise(x, z);
-                // Adjacent columns share a stone ledge, with smaller chips at its foot.
-                let qx = x.div_euclid(4);
-                let qz = z.div_euclid(4);
-                let shelf = noise(qx, qz);
-                let core = Vec2::new((qx * 4 + 2) as f32 / 72., (qz * 4 + 2) as f32 / 56.).length();
-                // Taper under the soil in shelves, leaving a few hanging rock spurs.
-                let mut depth = (1. - core).max(0.) * 40.;
-                for (cx, cz, h) in [(-31, 34, 32), (30, 28, 25), (-51, 4, 22), (11, -23, 27)] {
-                    let span = Vec2::new((qx * 4 + 2 - cx) as f32, (qz * 4 + 2 - cz) as f32);
-                    depth = depth.max(h as f32 - span.length() * 1.23);
-                }
-                let bottom = 2 - (depth + shelf * 5. + rough * 1.6) as i32;
-                let level = water_level(z);
-                let path = on_path(a, b);
-                let mut top = level;
-                if !path && dist > BANK + 1 {
-                    for (cx, cz, h) in [
-                        (-16, -37, 25),
-                        (19, -39, 19),
-                        (-45, -28, 13),
-                        (43, -24, 10),
-                        (-58, 2, 7),
-                        (34, 33, 3),
-                    ] {
-                        // Truncated peaks expose broad grassy terraces above the rock faces.
-                        let d =
-                            Vec2::new((qx * 4 + 2 - cx) as f32, (qz * 4 + 2 - cz) as f32).length();
-                        let rise = (h as f32 + 6. - d * 1.42 + shelf * 3. + rough * 0.86)
-                            .clamp(0., h as f32);
-                        top = top.max(level + rise as i32);
-                    }
-                }
-                for y in (bottom..=top).rev() {
-                    // Chipped, offset courses along the vertical rim.
-                    if y < level - 4 {
-                        let course = y.div_euclid(3);
-                        let chip = noise((x + course).div_euclid(3), z.div_euclid(3) + course * 19);
-                        if r + 0.006 * (level - 4 - y) as f32 + 0.034 * chip > 1. {
-                            break;
-                        }
-                    }
-                    let k = if channel && y == top {
-                        if (z < 0 && z % 6 == 0 && rough > 0.42) || (dist == BANK && rough > 0.79) {
-                            Foam
-                        } else {
-                            Water
-                        }
-                    } else if y == top && path {
-                        Path
-                    } else if y == top
-                        && ((dist == BANK + 1 && rough > 0.34) || (top > level + 3 && rough > 0.79))
-                    {
-                        Rock
-                    } else if y == top {
-                        Turf
-                    } else if y >= top - 3 && top <= level + 1 {
-                        Earth
-                    } else {
-                        Rock
-                    };
-                    map.put(x, y, z, k);
-                }
-                if top == level && !path && dist > BANK + 2 && rough > 0.938 && r < 0.92 {
-                    map.put(
-                        x,
-                        top + 1,
-                        z,
-                        if noise(z, x) > 0.68 { Flower } else { Leaf },
-                    );
-                }
-            }
-        }
-        // A stepped spring ending at the island's edge.
-        for z in SPRING..=FALL {
-            for x in stream(z) - BANK..=stream(z) + BANK {
-                let y = water_level(z);
-                map.put(x, y - 1, z, Water);
-            }
-        }
-        for (i, (x, z)) in [(-38, 24), (-26, -13), (28, 5)].into_iter().enumerate() {
-            let g = map.tree.add(0, &format!("House {:02}", 1 + i), true);
-            map.owner = map.tree.add(g, "Structure", false);
-            map.part = Some((Roof, map.tree.add(g, "Roof", false)));
-            map.cabin(x, z);
-            map.part = None;
-        }
-        let trees = map.tree.add(0, "Trees", true);
-        for (x, z) in [
-            (-58, 18),
-            (-49, -6),
-            (-39, -17),
-            (50, -10),
-            (55, -4),
-            (18, -17),
-        ] {
-            map.owner = map.tree.add(
-                trees,
-                &format!("Oak {:02}", map.tree.nodes.len() - trees),
-                false,
-            );
-            map.tree(x, z, false);
-        }
-        for (x, z) in [
-            (-55, -20),
-            (-39, -32),
-            (-29, -35),
-            (-49, -14),
-            (-12, -19),
-            (23, -22),
-            (32, -30),
-            (44, -21),
-            (55, -23),
-            (-57, 0),
-            (13, -5),
-            (-40, -4),
-            (-15, -8),
-            (46, -33),
-        ] {
-            map.owner = map.tree.add(
-                trees,
-                &format!("Fir {:02}", map.tree.nodes.len() - trees),
-                false,
-            );
-            map.tree(x, z, true);
-        }
-        let shrubs = map.tree.add(0, "Bushes", true); // Cluster shrubs on the banks, along the trails and around the cottage foundations.
-        for (x, z) in [
-            (-48, 31),
-            (-43, 33),
-            (-30, 20),
-            (-52, 19),
-            (-60, 5),
-            (-22, 41),
-            (-17, 42),
-            (-18, 20),
-            (-7, 13),
-            (-35, -5),
-            (-14, -16),
-            (14, 39),
-            (19, 36),
-            (29, 32),
-            (39, 25),
-            (18, 9),
-            (38, 6),
-            (44, 9),
-            (51, 14),
-            (33, -6),
-            (10, -22),
-            (-12, -27),
-        ] {
-            map.owner = map.tree.add(
-                shrubs,
-                &format!("Bush {:02}", map.tree.nodes.len() - shrubs),
-                false,
-            );
-            map.shrub(x, z);
-        }
-        let rocks = map.tree.add(0, "Rocks", true); // Broken boulders among the wildflowers and along both banks.
-        for (x, z) in [
-            (-52, 29),
-            (-31, 42),
-            (-14, 47),
-            (18, 43),
-            (42, 31),
-            (53, 18),
-            (-5, 9),
-            (14, 13),
-            (-9, 33),
-            (10, 48),
-            (-32, -2),
-        ] {
-            map.owner = map.tree.add(
-                rocks,
-                &format!("Boulder {:02}", map.tree.nodes.len() - rocks),
-                false,
-            );
-            for (dx, dz, r) in [(0, 0, 2), (3, 1, 1), (-2, -2, 1)] {
-                for i in -r..=r {
-                    for j in -r..=r {
-                        let (a, b) = (x + dx + i, z + dz + j);
-                        let y = map.ground(a, b);
-                        if map.get(IVec3::new(a, y, b)) != Turf || (a - stream(b)).abs() <= BANK {
-                            continue;
-                        }
-                        let height = r + 1 - (i * i + j * j) / r + (noise(a, b) * 1.5) as i32;
-                        for k in 1..=height {
-                            map.put(a, y + k, b, Rock);
-                        }
-                    }
-                }
-            }
-        }
-        map.pier();
-        map
-    }
-
-    fn shrub(&mut self, x: i32, z: i32) {
-        for (dx, dz, r) in [(-2, 0, 2), (1, 0, 3), (3, 1, 2)] {
-            for i in -r..=r {
-                for j in -r..=r {
-                    let (a, b) = (x + dx + i, z + dz + j);
-                    let y = self.ground(a, b);
-                    if self.get(IVec3::new(a, y, b)) != Turf || (a - stream(b)).abs() <= BANK + 1 {
-                        continue;
-                    }
-                    for k in 0..=r {
-                        if i * i + j * j + k * k <= r * r
-                            && matches!(self.get(IVec3::new(a, y + 1 + k, b)), Air | Leaf | Flower)
-                        {
-                            self.put(a, y + 1 + k, b, Bush);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn tree(&mut self, x: i32, z: i32, fir: bool) {
-        let base = self.ground(x, z);
-        let h = if fir { 16 } else { 12 } + (noise(x, z) * 4.) as i32;
-        for y in 1..=if fir { h - 2 } else { h } {
-            for i in 0..=1 {
-                for j in 0..=1 {
-                    self.put(x + i, base + y, z + j, Timber);
-                }
-            }
-        }
-        if !fir {
-            for (dx, dz) in [(-1, 0), (0, 1), (1, 0), (0, -1)] {
-                for step in 1..=3 {
-                    for dy in 0..=4 - step {
-                        self.put(x + dx * step, base + dy, z + dz * step, Timber);
-                    }
-                    self.put(x + dx * step, base + 4 + step, z + dz * step, Timber);
-                }
-            }
-        }
-        if fir {
-            for y in 5..=h + 2 {
-                let w = ((h + 3 - y) / 3 + 1 - (y % 4) / 2 - (y % 4 == 3) as i32).max(0);
-                for i in -w..=w {
-                    for j in -w..=w {
-                        if i.abs() + j.abs() <= w + 1 && (i * j == 0 || noise(i + y, j) > 0.21) {
-                            self.put(x + i, base + y, z + j, Fir);
-                        }
-                    }
-                }
-            }
-        } else {
-            for (dx, dy, dz, r) in [
-                (0, 3, 0, 6),
-                (-6, 2, 2, 4),
-                (5, 3, -2, 4),
-                (2, 2, 5, 4),
-                (-4, 0, 1, 5),
-                (4, -1, 2, 5),
-                (0, 0, -4, 5),
-                (-1, 0, 4, 4),
-            ] {
-                for n in 0..=3 {
-                    self.put(x + dx * n / 3, base + h - 4 + n, z + dz * n / 3, Timber);
-                }
-                for i in -r..=r {
-                    for j in -r..=r {
-                        for k in -r..=r {
-                            if i * i + j * j + k * k <= r * r + (noise(x + i, z + k) * 5.) as i32 {
-                                self.put(x + dx + i, base + h + dy + j, z + dz + k, Oak);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn cabin(&mut self, x: i32, z: i32) {
-        let base = self.ground(x, z);
-        for i in -7i32..=7 {
-            for j in -5i32..=5 {
-                for y in base - 2..=base {
-                    self.put(x + i, y, z + j, Rock);
-                }
-                for y in 1..=7 {
-                    let front = j.abs() == 5;
-                    let post = if front {
-                        i.abs() == 7 || i.abs() == 2
-                    } else {
-                        j.abs() == 5 || j == 0
-                    };
-                    let k = if y == 1 || y == 7 || post {
-                        Timber
-                    } else if j == 5 && i.abs() <= 1 {
-                        Plank
-                    } else if (3..=5).contains(&y)
-                        && (if front {
-                            (4..=5).contains(&i.abs())
-                        } else {
-                            (2..=3).contains(&j.abs())
-                        })
-                    {
-                        Light
-                    } else {
-                        Plaster
-                    };
-                    self.put(x + i, base + y, z + j, k);
-                }
-            }
-        }
-        for i in -9i32..=9 {
-            let peak = 14 - i.abs() * 2 / 3;
-            for j in -7i32..=7 {
-                for y in 8..peak {
-                    if j.abs() <= 5 {
-                        self.put(
-                            x + i,
-                            base + y,
-                            z + j,
-                            if i == 0 { Timber } else { Plaster },
-                        );
-                    }
-                }
-                self.put(x + i, base + peak - 1, z + j, Timber);
-                self.put(x + i, base + peak, z + j, Roof);
-            }
-        }
-        for y in 8..=15 {
-            for i in 4..=5 {
-                for j in -3..=-2 {
-                    self.put(x + i, base + y, z + j, Rock);
-                }
-            }
-        }
-        for i in -3..=3 {
-            for j in 6..=8 {
-                self.put(x + i, base + 1, z + j, Plank);
-                self.put(x + i, base + 6, z + j, Roof);
-            }
-        }
-        for i in [-3, 3] {
-            for y in 2..6 {
-                self.put(x + i, base + y, z + 8, Timber);
-            }
-        }
-        self.put(x + 2, base + 4, z + 6, Light);
-    }
-
-    fn pier(&mut self) {
-        for (a, b, z, w) in [(-8i32, 15, 29, 2), (60, PIER_END, 0, 6)] {
-            let g = self
-                .tree
-                .add(0, if a < 0 { "Bridge" } else { "Deck" }, true);
-            self.owner = self.tree.add(g, "Supports", false);
-            self.part = Some((Plank, self.tree.add(g, "Boards", false)));
-            for x in a..=b {
-                let deck = if a < 0 && x > -6 && x < 14 { 11 } else { 10 };
-                for j in -w..=w {
-                    self.put(x, deck, z + j, Plank);
-                }
-                for s in [-1, 1] {
-                    let edge = z + s * w;
-                    if (b - x) % 5 == 0 {
-                        for y in (if a > 0 {
-                            -1
-                        } else if (x - stream(edge)).abs() <= BANK {
-                            deck
-                        } else {
-                            8
-                        })..=deck + 2
-                        {
-                            self.put(x, y, edge, Timber);
-                        }
-                        self.put(x, deck + 3, edge, Light);
-                        if a > 0 && x > a + 4 {
-                            for n in 1..5 {
-                                self.put(x - n, deck - n - 1, edge, Timber);
-                                self.put(x - n, deck + n - 6, edge, Timber);
-                            }
-                        }
-                    }
-                    if a > 0 {
-                        self.put(x, deck - 1, edge, Timber);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn noise(x: i32, z: i32) -> f32 {
-    let h = (x as u32).wrapping_mul(0x9e3779b1) ^ (z as u32).wrapping_mul(0x85ebca77);
-    let h = (h ^ (h >> 16)).wrapping_mul(0x7feb352d);
-    ((h ^ (h >> 15)) & 65535) as f32 / 65535.
-}
-fn water_level(z: i32) -> i32 {
-    9 + (-z).max(0) / 6
-}
-fn stream(z: i32) -> i32 {
-    (3. + 5. * (z as f32 * 0.12).sin()) as i32
-}
-fn on_path(x: f32, z: f32) -> bool {
-    let p = Vec2::new(x, z);
-    for points in [
-        &[
-            (-38, 32),
-            (-31, 36),
-            (-20, 29),
-            (15, 29),
-            (28, 20),
-            (46, 14),
-            (62, 0),
-        ][..],
-        &[(-26, -5), (-31, 5), (-22, 15), (-20, 29)],
-        &[(28, 20), (28, 12)],
-    ] {
-        for seg in points.windows(2) {
-            let [a, b] = [seg[0], seg[1]].map(|(x, z)| Vec2::new(x as f32, z as f32));
-            let d = b - a;
-            if p.distance(a + d * ((p - a).dot(d) / d.length_squared()).clamp(0., 1.)) < 2.65 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 // Bake the fixed afternoon light into the static island. Two nearby rays
 // give penumbra at canopy edges without a large dynamic shadow map.
-impl Island {
+trait Lighting {
+    fn exposure(&self, p: IVec3, n: IVec3) -> f32;
+}
+impl Lighting for Island {
     fn exposure(&self, p: IVec3, n: IVec3) -> f32 {
         if n.y < 0 {
             return 0.;
@@ -811,14 +225,17 @@ struct Layers {
     plaster: SurfaceBatch,
     flowers: SurfaceBatch,
     fringe: SurfaceBatch,
-    foam: SurfaceBatch,
-    water: SurfaceBatch,
+    liquid: super::water::render::Sheet,
     lights: SurfaceBatch,
     frames: SurfaceBatch,
     sprays: SurfaceBatch,
     leaves: SurfaceBatch,
 }
-impl Island {
+trait IslandRender {
+    fn from_world(world: &VoxelWorld) -> Self;
+    fn mesh(&self, world: &VoxelWorld, debug: DebugState, water: &super::water::Water) -> Layers;
+}
+impl IslandRender for Island {
     fn from_world(world: &VoxelWorld) -> Self {
         let mut map = Self::empty();
         for (&p, b) in &world.blocks {
@@ -829,6 +246,11 @@ impl Island {
     }
     fn mesh(&self, world: &VoxelWorld, debug: DebugState, water: &super::water::Water) -> Layers {
         let mut layers = Layers::default();
+        if !debug.topology {
+            for p in water.pending_cells() {
+                layers.liquid.cell(&world.blocks, water, p);
+            }
+        }
         let frames = &mut layers.frames;
         let caps = super::terrain::Caps::new(&world.blocks);
         for (index, &k) in self.cells.iter().enumerate() {
@@ -836,6 +258,10 @@ impl Island {
                 continue;
             }
             let p = position(index);
+            if matches!(k, Water | Foam) && !debug.topology {
+                layers.liquid.cell(&world.blocks, water, p);
+                continue;
+            }
             // Cool the exposed underside as the cliff recedes below the rim.
             let shade = if k == Rock {
                 ((p.y + 58) as f32 / 58.).clamp(0.40, 1.)
@@ -850,9 +276,10 @@ impl Island {
                     0.84 + var * 0.29
                 };
             for n in IVec3::AXES.into_iter().flat_map(|d| [d, -d]) {
-                if !matches!(self.get(p + n), Air | Flower | Leaf)
-                    && !water.flows.contains_key(&(p + n))
-                    && !(water.flows.contains_key(&p) && matches!(self.get(p + n), Water | Foam))
+                let neighbor = self.get(p + n);
+                // Transparent water needs an opaque riverbed and banks behind it.
+                if !matches!(neighbor, Air | Flower | Leaf)
+                    && (debug.topology || !matches!(neighbor, Water | Foam))
                 {
                     continue;
                 }
@@ -938,8 +365,7 @@ impl Island {
                 let batch = match k {
                     Oak | Bush | Fir | Leaf => &mut layers.leaves,
                     Flower => &mut layers.flowers,
-                    Water => &mut layers.water,
-                    Foam => &mut layers.foam,
+
                     Light => &mut layers.lights,
                     Plaster => &mut layers.plaster,
                     _ => &mut layers.atlas,
@@ -964,19 +390,6 @@ impl Island {
                     uv,
                     [1.; 4],
                 );
-                if let Some(flow) = water.flows.get(&p) {
-                    let start = batch.positions.len() - 4;
-                    let level = f32::from(flow.level) / 10.;
-                    for vertex in &mut batch.positions[start..] {
-                        if flow.falling {
-                            let width = level.sqrt();
-                            vertex[0] = p.x as f32 + (vertex[0] - p.x as f32) * width;
-                            vertex[2] = p.z as f32 + (vertex[2] - p.z as f32) * width;
-                        } else {
-                            vertex[1] = p.y as f32 - 0.5 + (vertex[1] - (p.y as f32 - 0.5)) * level;
-                        }
-                    }
-                }
                 if turn {
                     let end = batch.uvs.len();
                     batch.uvs[end - 4..].rotate_right(1);
@@ -1027,27 +440,10 @@ fn moorings(
     ship_pose: &Transform,
     island_pose: &Transform,
 ) -> Vec<super::rig::Part> {
-    let mut ropes = Vec::new();
-    for (z, rail) in [
-        (-6, Vec3::new(-8., 11., -9.)),
-        (6, Vec3::new(-16., 11., -5.)),
-    ] {
-        let Some(&target) = ship
-            .blocks
-            .keys()
-            .min_by_key(|p| ((**p - rail.as_ivec3()).length_squared(), p.x, p.y, p.z))
-        else {
-            continue;
-        };
-        let rail = target.as_vec3();
-        let a = Vec3::new(PIER_END as f32, 12., z as f32);
-        let b = island_pose.rotation.inverse()
-            * (ship_pose.transform_point(rail) - island_pose.translation);
-        if a.distance(b) > 0.01 {
-            ropes.push(super::rig::Part::line(a, b, 16, 1.5));
-        }
-    }
-    ropes
+    aether_voxels::harbor::moorings(&ship.blocks, ship_pose, island_pose)
+        .into_iter()
+        .map(|(a, b)| super::rig::Part::line(a, b, 16, 1.5))
+        .collect()
 }
 
 #[derive(Component)]
@@ -1066,7 +462,7 @@ pub(super) fn load(
     mut materials: ResMut<Assets<StandardMaterial>>,
     assets: Res<AssetServer>,
     maps: Res<super::fittings::Maps>,
-    mut lines: Local<Option<(u64, Transform, Transform, Vec<usize>)>>,
+    mut moored: Local<bool>,
 ) {
     if !scenes.island {
         return;
@@ -1077,30 +473,50 @@ pub(super) fn load(
         return;
     };
     let ship = &ship_body.world;
-    if lines
-        .as_ref()
-        .is_none_or(|(rev, a, b, _)| *rev != ship.revision || a != ship_pose || b != island_pose)
-    {
-        let mut ids = lines.take().map(|(_, _, _, ids)| ids).unwrap_or_default();
+    // Seed ordinary editable ropes once. Rebuilding the hull must not
+    // restore released ends or reset the line length after a transform.
+    if !*moored {
         let tree = &mut island_body.editor.tree;
         for (i, part) in moorings(ship, ship_pose, island_pose)
             .into_iter()
             .enumerate()
         {
-            if i >= ids.len() {
-                ids.push(tree.add(
-                    0,
-                    if i == 0 {
-                        "Bow mooring"
-                    } else {
-                        "Stern mooring"
-                    },
-                    false,
-                ));
-            }
-            tree.nodes[ids[i]].part = Some(Box::new(part));
+            let id = tree.add(
+                0,
+                if i == 0 {
+                    "Bow mooring"
+                } else {
+                    "Stern mooring"
+                },
+                false,
+            );
+            let a = part.pose.transform_point(part.graph.nodes[0].position);
+            let b = part
+                .pose
+                .transform_point(part.graph.nodes.last().unwrap().position);
+            let rail = ship_pose.rotation.inverse()
+                * (island_pose.transform_point(b) - ship_pose.translation);
+            tree.nodes[id].part = Some(Box::new(part));
+            tree.bind(
+                id,
+                0,
+                Some(super::rig::Pin {
+                    body: selection.island,
+                    target: None,
+                    point: a,
+                }),
+            );
+            tree.bind(
+                id,
+                1,
+                Some(super::rig::Pin {
+                    body: selection.ship,
+                    target: None,
+                    point: rail,
+                }),
+            );
         }
-        *lines = Some((ship.revision, *ship_pose, *island_pose, ids));
+        *moored = true;
     }
     let island = &island_body.world;
     let current = (
@@ -1124,6 +540,15 @@ pub(super) fn load(
     }
     let layers = Island::from_world(island).mesh(island, *debug, &water);
     use aether_voxels::wind::Bend;
+    super::water::render::spawn(
+        layers.liquid,
+        &mut commands,
+        selection.island,
+        &mut meshes,
+        &mut materials,
+        &maps,
+        debug.wireframe,
+    );
     let sprays = Bend::tips(&layers.sprays, 0.28);
     let leaves = Bend::canopy(&layers.leaves, 0.13);
     let boards = if debug.topology {
@@ -1175,14 +600,6 @@ pub(super) fn load(
         (layers.fringe, None, tinted(Detail::Foliage)),
         (layers.flowers, None, tinted(Detail::Flower)),
         (
-            layers.foam,
-            None,
-            StandardMaterial {
-                base_color_texture: Some(maps.get(Detail::Foam)),
-                ..default()
-            },
-        ),
-        (
             layers.frames,
             None,
             StandardMaterial {
@@ -1197,17 +614,6 @@ pub(super) fn load(
                 base_color_texture: Some(maps.get(Detail::Foliage)),
                 unlit: true,
                 cull_mode: None,
-                ..default()
-            },
-        ),
-        (
-            layers.water,
-            None,
-            StandardMaterial {
-                base_color_texture: Some(maps.get(Detail::Water)),
-                perceptual_roughness: 0.21,
-                reflectance: 0.6,
-                emissive: LinearRgba::new(0., 0.046, 0.085, 1.),
                 ..default()
             },
         ),
@@ -1260,7 +666,7 @@ mod tests {
     #[test]
     fn isolated_harbor_stone_samples_the_rock_tile_on_every_face() {
         let world = VoxelWorld::single(IVec3::ZERO, BlockKind::Stone.into());
-        let layers = Island::from_world(&world).mesh(&world, default());
+        let layers = Island::from_world(&world).mesh(&world, default(), &default());
         assert_eq!(layers.atlas.uvs.len(), 24);
         for face in layers.atlas.uvs.chunks_exact(4) {
             assert!(face.iter().flatten().all(|&x| x > 0. && x < 1. / 3.));
@@ -1323,38 +729,6 @@ mod tests {
         assert!(make(&ship).is_empty());
     }
     #[test]
-    fn flowing_water_geometry_reflects_its_level() {
-        let mut world = VoxelWorld::single(IVec3::ZERO, BlockKind::Foam.into());
-        let mut water = super::super::water::Water::default();
-        water.flows.insert(
-            IVec3::ZERO,
-            super::super::water::Flow {
-                level: 5,
-                falling: true,
-                owner: 1,
-            },
-        );
-        let layers = Island::from_world(&world).mesh(&world, default(), &water);
-        let max_x = layers
-            .water
-            .positions
-            .iter()
-            .map(|p| p[0])
-            .fold(0., f32::max);
-        assert!((max_x - 0.5_f32.sqrt() * 0.5).abs() < 0.0001);
-
-        world.blocks.insert(IVec3::ZERO, BlockKind::Water.into());
-        water.flows.get_mut(&IVec3::ZERO).unwrap().falling = false;
-        let layers = Island::from_world(&world).mesh(&world, default(), &water);
-        let max_y = layers
-            .water
-            .positions
-            .iter()
-            .map(|p| p[1])
-            .fold(-1., f32::max);
-        assert_eq!(max_y, 0.);
-    }
-    #[test]
     fn harbor_has_a_continuous_river_and_both_tree_types() {
         let m = Island::build();
         for z in SPRING..=FALL {
@@ -1402,11 +776,9 @@ mod tests {
         assert!(m.cells == reconstructed.cells);
         let layers = reconstructed.mesh(&body.world, default(), &default());
         for b in [
-            layers.water,
             layers.lights,
             layers.atlas,
             layers.plaster,
-            layers.foam,
             layers.fringe,
             layers.flowers,
             layers.leaves,
@@ -1418,5 +790,22 @@ mod tests {
         let mut water = super::super::water::Water::default();
         water.refresh(&mut body.world, &mut body.editor.tree);
         assert!(water.flows.iter().any(|(p, f)| p.z > FALL && f.falling));
+        for z in SPRING..FALL {
+            if water_level(z + 1) < water_level(z) {
+                for x in stream(z) - BANK..=stream(z) + BANK {
+                    assert_eq!(m.get(IVec3::new(x, water_level(z) - 2, z)), Water);
+                }
+            }
+        }
+        let leaks: Vec<_> = water
+            .flows
+            .keys()
+            .filter(|p| p.z >= SPRING && p.z < 0 && (p.x - stream(p.z)).abs() > BANK)
+            .collect();
+        assert!(
+            leaks.is_empty(),
+            "water outside the stepped channel: {:?}",
+            &leaks[..leaks.len().min(12)]
+        );
     }
 }

@@ -20,17 +20,20 @@ fn blocked(
     height: f32,
     bodies: &Query<(&Grid, &Transform), Without<FirstPersonPlayer>>,
 ) -> bool {
-    let base = p.round().as_ivec3();
-    for x in -1..=1 {
-        for y in -2..=1 {
-            for z in -1..=1 {
-                let c = base + IVec3::new(x, y, z);
-                if overlaps(p, height, c)
-                    && bodies
-                        .iter()
-                        .any(|(g, t)| g.cells.contains_key(&(c - t.translation.as_ivec3())))
-                {
-                    return true;
+    for (g, t) in bodies.iter() {
+        let p = t.rotation.inverse() * (p - t.translation);
+        let base = p.round().as_ivec3();
+        for x in -1..=1 {
+            for y in -2..=1 {
+                for z in -1..=1 {
+                    let c = base + IVec3::new(x, y, z);
+                    if overlaps(p, height, c)
+                        && g.cells
+                            .get(&c)
+                            .is_some_and(|b| !aether_voxels::water::liquid(b))
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -86,11 +89,12 @@ pub fn drive(
         m.tether = bodies
             .iter()
             .filter_map(|(g, t)| {
-                aether_voxels::trace_within(
-                    tr.translation - t.translation,
-                    *tr.forward(),
+                aether_voxels::trace_filtered(
+                    t.rotation.inverse() * (tr.translation - t.translation),
+                    t.rotation.inverse() * *tr.forward(),
                     &g.cells,
                     36.,
+                    |b| !aether_voxels::water::liquid(b),
                 )
             })
             .map(|(d, _)| d)
@@ -183,7 +187,7 @@ pub fn drive(
         }
     }
     if tr.translation.y < -42. {
-        tr.translation = Vec3::new(0., 18., 6.);
+        tr.translation = grid::SPAWN;
         *m = Motion {
             eye: STAND,
             flying: true,

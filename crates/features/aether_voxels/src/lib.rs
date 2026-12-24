@@ -856,6 +856,18 @@ pub fn trace_within(
     blocks: &HashMap<IVec3, Block>,
     reach: f32,
 ) -> Option<(f32, Hit)> {
+    trace_filtered(origin, direction, blocks, reach, |_| true)
+}
+
+/// DDA traversal with a caller-provided hit filter. Rejected cells are
+/// traversed without restarting the ray or losing its entry face.
+pub fn trace_filtered(
+    origin: Vec3,
+    direction: Vec3,
+    blocks: &HashMap<IVec3, Block>,
+    reach: f32,
+    accept: impl Fn(&Block) -> bool,
+) -> Option<(f32, Hit)> {
     let mut cell = (origin + Vec3::splat(0.5)).floor().as_ivec3();
     let step = direction.signum().as_ivec3();
     let stride = direction.abs().recip();
@@ -873,7 +885,7 @@ pub fn trace_within(
         }
         let delta = IVec3::AXES[axis] * step[axis];
         cell += delta;
-        if blocks.contains_key(&cell) {
+        if blocks.get(&cell).is_some_and(&accept) {
             return Some((
                 distance,
                 Hit {
@@ -885,3 +897,6 @@ pub fn trace_within(
         next[axis] += stride[axis];
     }
 }
+
+pub mod harbor;
+pub mod water;

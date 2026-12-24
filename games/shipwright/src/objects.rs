@@ -95,19 +95,23 @@ pub(super) fn mode(
 
 // Grid traversal for unit cubes centered at integer coordinates. The local
 // transforms are rigid, so distances remain comparable between entities.
+#[cfg(test)]
 pub(super) use aether_voxels::trace;
 pub(super) fn pick<'a>(
     origin: Vec3,
     direction: Vec3,
     objects: impl Iterator<Item = (Entity, &'a Body, &'a Transform)>,
+    through_water: bool,
 ) -> Option<(Entity, Hit)> {
     objects
         .filter_map(|(id, body, t)| {
             let inverse = t.rotation.inverse();
-            trace(
+            aether_voxels::trace_filtered(
                 inverse * (origin - t.translation),
                 inverse * direction,
                 &body.world.blocks,
+                2000.,
+                |b| !through_water || !water::liquid(b),
             )
             .map(|(d, h)| (d, id, h))
         })
@@ -203,11 +207,163 @@ mod tests {
             pose.translation + forward * 15.,
             -forward,
             [(b, &back, &far), (a, &front, &pose)].into_iter(),
+            false,
         )
         .unwrap();
         assert_eq!(id, a);
         assert_eq!(hit.cell, IVec3::ZERO);
         assert_eq!(hit.normal, IVec3::Z);
+    }
+
+    #[test]
+    fn build_ray_crosses_water_and_undo_preserves_source_ownership() {
+        let mut ecs = World::new();
+        let id = ecs.spawn_empty().id();
+        let mut body = sample("River");
+        body.editor.tree = hierarchy::Tree::new("Island", "Ground");
+        let river = body.editor.tree.add(0, "River", false);
+        body.editor.tree.owners.insert(IVec3::Y, river);
+        body.world.blocks.insert(IVec3::Y, BlockKind::Water.into());
+        body.world
+            .blocks
+            .insert(IVec3::Y * 2, BlockKind::Foam.into());
+        let pose = Transform::IDENTITY;
+        let hit = |through| {
+            pick(
+                Vec3::Y * 4.,
+                Vec3::NEG_Y,
+                [(id, &body, &pose)].into_iter(),
+                through,
+            )
+            .unwrap()
+            .1
+        };
+        assert_eq!(hit(false).cell, IVec3::Y * 2);
+        let bed = hit(true);
+        assert_eq!(bed.cell, IVec3::ZERO);
+        assert_eq!(bed.normal, IVec3::Y);
+        body.editor.material = BlockKind::Iron;
+        apply_click(&mut body.world, &mut body.editor, bed, false, false, false);
+        assert_eq!(body.world.blocks[&IVec3::Y].kind, BlockKind::Iron);
+        undo(&mut body.world, &mut body.editor);
+        assert_eq!(body.world.blocks[&IVec3::Y].kind, BlockKind::Water);
+        assert_eq!(body.editor.tree.owner(IVec3::Y), river);
+        apply_click(&mut body.world, &mut body.editor, bed, false, false, true);
+        undo(&mut body.world, &mut body.editor);
+        assert!(!body.world.blocks.contains_key(&IVec3::Y));
+    }
+
+    #[test]
+    fn selected_voxels_can_be_constrained_by_clicking_the_object_first() {
+        let mut app = App::new();
+        let mut body = sample("Ship");
+        body.editor.tree = hierarchy::Tree::new("Ship", "Hull");
+        for cell in [IVec3::NEG_Y * 5, IVec3::NEG_Y * 5 + IVec3::X] {
+            body.world.blocks.insert(cell, BlockKind::Iron.into());
+            body.editor.tree.picked.insert(cell);
+        }
+        hierarchy::detach(&mut body.world, &mut body.editor, true).unwrap();
+        let load = body.editor.tree.focus;
+        let (_, mut face) = body
+            .editor
+            .tree
+            .pick_pin(Entity::PLACEHOLDER, Vec3::NEG_Y * 2., Vec3::NEG_Y, 10.)
+            .unwrap();
+        let ship = app.world_mut().spawn(body).id();
+        let island = app.world_mut().spawn_empty().id();
+        let mut buttons = ButtonInput::<MouseButton>::default();
+        buttons.press(MouseButton::Left);
+        buttons.release(MouseButton::Left);
+        app.insert_resource(buttons)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<water::Water>()
+            .init_resource::<BlueprintStatus>()
+            .init_resource::<studio::Studio>()
+            .init_resource::<Time<Real>>()
+            .insert_resource(Selection {
+                ship,
+                island,
+                active: ship,
+                hovered: Some(ship),
+                editing: true,
+            })
+            .add_systems(Update, edit_voxels);
+        let mut tools = app.world_mut().resource_mut::<studio::Studio>();
+        tools.placing = Some(rig::Pattern::new(8, 1));
+        face.body = ship;
+        tools.hover_pin = Some(face);
+        app.update();
+        app.world_mut().resource_mut::<studio::Studio>().hover_pin = Some(rig::Pin {
+            body: ship,
+            target: None,
+            point: Vec3::NEG_Y * 0.5,
+        });
+        app.update();
+        let body = app.world().get::<Body>(ship).unwrap();
+        let t = &body.editor.tree;
+        assert!(t.is_rope(t.focus));
+        let rope = t.nodes[t.focus].part.as_ref().unwrap();
+        assert_eq!(rope.pins[0].unwrap().target, Some(load));
+        assert!(rope.graph.nodes.last().unwrap().is_fixed());
+        assert_eq!(body.world.blocks.len(), 1);
+        assert!(t.nodes[load].part.as_ref().unwrap().dynamic);
+    }
+
+    #[test]
+    fn harbor_rope_clicks_resolve_both_grids_regardless_of_active_body() {
+        for reverse in [false, true] {
+            let mut app = App::new();
+            let spawn = |app: &mut App, name, pose| {
+                let mut body = sample(name);
+                body.editor.tree = hierarchy::Tree::new(name, "Base");
+                app.world_mut().spawn((body, pose)).id()
+            };
+            let ship_pose = Transform::from_xyz(2., 3., 5.);
+            let island_pose = harbor::transform();
+            let ship = spawn(&mut app, "Ship", ship_pose);
+            let island = spawn(&mut app, "Island", island_pose);
+            let active = if reverse { ship } else { island };
+            let mut buttons = ButtonInput::<MouseButton>::default();
+            buttons.press(MouseButton::Left);
+            buttons.release(MouseButton::Left);
+            app.insert_resource(buttons)
+                .init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<water::Water>()
+                .init_resource::<BlueprintStatus>()
+                .init_resource::<studio::Studio>()
+                .init_resource::<Time<Real>>()
+                .insert_resource(Selection {
+                    ship,
+                    island,
+                    active,
+                    hovered: None,
+                    editing: reverse,
+                })
+                .add_systems(Update, edit_voxels);
+            app.world_mut().resource_mut::<studio::Studio>().placing =
+                Some(rig::Pattern::new(8, 1));
+            let mut ends = [(ship, ship_pose), (island, island_pose)];
+            if reverse {
+                ends.reverse();
+            }
+            for (id, _) in ends {
+                app.world_mut().resource_mut::<Selection>().hovered = Some(id);
+                app.world_mut().resource_mut::<studio::Studio>().hover_pin = Some(rig::Pin {
+                    body: id,
+                    target: None,
+                    point: Vec3::Y * 0.5,
+                });
+                app.update();
+            }
+            let t = &app.world().get::<Body>(active).unwrap().editor.tree;
+            let line = t.nodes[t.focus].part.as_ref().unwrap();
+            let pose = *app.world().get::<Transform>(active).unwrap() * t.local_pose(t.focus);
+            for (end, (id, tr)) in ends.into_iter().enumerate() {
+                assert_eq!(line.pins[end].unwrap().body, id);
+                let actual = pose.transform_point(line.graph.nodes[end * 7].position);
+                assert!(actual.distance(tr.transform_point(Vec3::Y * 0.5)) < 1e-4);
+            }
+        }
     }
 
     #[test]
@@ -230,6 +386,7 @@ mod tests {
         let island = app.world_mut().spawn_empty().id();
         app.init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<water::Water>()
             .init_resource::<BlueprintStatus>()
             .init_resource::<studio::Studio>()
             .init_resource::<Time<Real>>()
@@ -278,6 +435,7 @@ mod tests {
         buttons.release(MouseButton::Left);
         app.insert_resource(buttons)
             .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<water::Water>()
             .init_resource::<BlueprintStatus>()
             .init_resource::<studio::Studio>()
             .init_resource::<Time<Real>>()

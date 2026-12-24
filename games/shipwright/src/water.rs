@@ -1,34 +1,27 @@
+pub(super) mod render;
+pub(super) mod underwater;
 use super::*;
-use std::collections::{HashMap, HashSet, VecDeque};
 
-const FULL: u8 = 10;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Flow {
-    pub level: u8,
-    pub falling: bool,
-    pub(super) owner: usize,
-}
-
-impl Flow {
-    fn block(self) -> Block {
-        if self.falling {
-            BlockKind::Foam.into()
-        } else {
-            BlockKind::Water.into()
-        }
-    }
-}
+pub(super) use aether_voxels::water::liquid;
 
 #[derive(Resource, Default)]
 pub(super) struct Water {
-    pub flows: HashMap<IVec3, Flow>,
+    state: aether_voxels::water::Water,
     revision: Option<u64>,
+    // Absolute arrival times survive unrelated edits. Only arrived cells
+    // are inserted into the editable grid and participate in picking.
+    pending: Vec<(f32, IVec3)>,
 }
 
 impl Water {
+    #[cfg(test)]
     pub(super) fn refresh(&mut self, world: &mut VoxelWorld, tree: &mut hierarchy::Tree) {
-        for (p, flow) in self.flows.drain() {
+        self.plan(world, tree, 0.);
+        self.advance(world, tree, f32::INFINITY);
+    }
+    fn plan(&mut self, world: &mut VoxelWorld, tree: &mut hierarchy::Tree, now: f32) {
+        self.pending.clear();
+        for (p, flow) in self.state.flows.drain() {
             if world.blocks.get(&p) == Some(&flow.block()) {
                 world.blocks.remove(&p);
                 tree.owners.remove(&p);
@@ -37,74 +30,39 @@ impl Water {
             }
         }
 
-        let mut sources: Vec<_> = world
-            .blocks
-            .iter()
-            .filter_map(|(&p, b)| matches!(b.kind, BlockKind::Water | BlockKind::Foam).then_some(p))
-            .collect();
-        sources.sort_by_key(|p| (p.x, p.y, p.z));
-        let source_set: HashSet<_> = sources.iter().copied().collect();
-        let mut queue: VecDeque<_> = sources
-            .into_iter()
-            .map(|p| {
-                (
-                    p,
-                    Flow {
-                        level: FULL,
-                        falling: false,
-                        owner: tree.owner(p),
-                    },
-                )
-            })
-            .collect();
+        self.state
+            .solve(&world.blocks, |p| tree.owner(p), harbor::inside, now);
+        self.pending
+            .extend(self.state.arrival.iter().map(|(&p, &at)| (at, p)));
+        self.pending.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        self.revision = Some(world.revision);
+    }
 
-        while let Some((p, flow)) = queue.pop_front() {
-            if !source_set.contains(&p) && self.flows.get(&p) != Some(&flow) {
-                continue;
-            }
-            if flow.level <= 1 {
-                continue;
-            }
-            let below = p + IVec3::NEG_Y;
-            if !harbor::inside(below) {
-                continue;
-            }
-            let can_fall = !source_set.contains(&below)
-                && (!world.blocks.contains_key(&below) || self.flows.contains_key(&below));
-            let directions: &[IVec3] = if can_fall {
-                &[IVec3::NEG_Y]
-            } else {
-                &[IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z]
-            };
-            for &direction in directions {
-                let next = p + direction;
-                if !harbor::inside(next) || world.blocks.contains_key(&next) {
-                    continue;
-                }
-                let next_flow = Flow {
-                    level: flow.level - 1,
-                    falling: direction == IVec3::NEG_Y,
-                    owner: flow.owner,
-                };
-                if self.flows.get(&next).is_some_and(|old| {
-                    old.level > next_flow.level
-                        || old.level == next_flow.level && (old.falling || !next_flow.falling)
-                }) {
-                    continue;
-                }
-                self.flows.insert(next, next_flow);
-                queue.push_back((next, next_flow));
-            }
-        }
-        for (&p, &flow) in &self.flows {
+    fn advance(&mut self, world: &mut VoxelWorld, tree: &mut hierarchy::Tree, now: f32) {
+        while self.pending.last().is_some_and(|(at, _)| *at <= now) {
+            let (_, p) = self.pending.pop().unwrap();
+            let flow = self.flows[&p];
             world.blocks.insert(p, flow.block());
             tree.owners.insert(p, flow.owner);
+            tree.include_flow(p, flow.owner, world.revision);
         }
-        self.revision = Some(world.revision);
+    }
+
+    // Mesh the complete path once. The leading edge advances in the water
+    // vertex buffers, without regenerating the static island every tick.
+    pub(super) fn pending_cells(&self) -> impl Iterator<Item = IVec3> + '_ {
+        self.pending.iter().map(|&(_, p)| p)
     }
 }
 
+impl std::ops::Deref for Water {
+    type Target = aether_voxels::water::Water;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
 pub(super) fn update(
+    time: Res<Time>,
     scenes: Res<harbor::Scenes>,
     selection: Res<Selection>,
     mut bodies: Query<&mut Body>,
@@ -116,12 +74,17 @@ pub(super) fn update(
     let Ok(body) = bodies.get(selection.island) else {
         return;
     };
-    if water.revision == Some(body.world.revision) {
+    let changed = water.revision != Some(body.world.revision);
+    let now = time.elapsed_secs();
+    if !changed && !water.pending.last().is_some_and(|(at, _)| *at <= now) {
         return;
     }
     let mut body = bodies.get_mut(selection.island).unwrap();
     let Body { world, editor, .. } = &mut *body;
-    water.refresh(world, &mut editor.tree);
+    if changed {
+        water.plan(world, &mut editor.tree, now);
+    }
+    water.advance(world, &mut editor.tree, now);
 }
 
 #[cfg(test)]
@@ -137,17 +100,45 @@ mod tests {
     }
 
     #[test]
-    fn falling_water_loses_a_tenth_per_block_and_stops() {
+    fn falling_front_advances_before_spreading_and_survives_an_edit() {
+        let (mut world, mut tree, mut water) = setup();
+        world
+            .blocks
+            .insert(IVec3::NEG_Y * 4, BlockKind::Stone.into());
+        water.plan(&mut world, &mut tree, 5.);
+        let first = IVec3::NEG_Y;
+        let last = first * 3;
+        let side = last + IVec3::X;
+        water.advance(&mut world, &mut tree, 5.33);
+        assert!(world.blocks.contains_key(&first));
+        assert!(!world.blocks.contains_key(&last));
+        let at = water.arrival[&last];
+        world.revision += 1;
+        water.plan(&mut world, &mut tree, 5.4);
+        assert_eq!(at, water.arrival[&last]);
+        water.advance(&mut world, &mut tree, at);
+        assert!(world.blocks.contains_key(&last));
+        assert!(!world.blocks.contains_key(&side));
+        water.advance(&mut world, &mut tree, at + 0.13);
+        assert!(world.blocks.contains_key(&side));
+        world.blocks.remove(&IVec3::ZERO);
+        water.plan(&mut world, &mut tree, 6.);
+        water.advance(&mut world, &mut tree, 20.);
+        assert!(!world.blocks.values().any(liquid));
+    }
+
+    #[test]
+    fn waterfall_stops_after_thirty_blocks() {
         let (mut world, mut tree, mut water) = setup();
         water.refresh(&mut world, &mut tree);
-        for depth in 1..10 {
+        for depth in 1..=30 {
             let p = IVec3::NEG_Y * depth;
-            assert_eq!(water.flows[&p].level, 10 - depth as u8);
+            assert_eq!(water.flows[&p].level, 31 - depth as u8);
             assert!(water.flows[&p].falling);
             assert_eq!(world.blocks[&p].kind, BlockKind::Foam);
         }
-        assert!(!world.blocks.contains_key(&(IVec3::NEG_Y * 10)));
-        assert_eq!(water.flows.len(), 9);
+        assert!(!world.blocks.contains_key(&(IVec3::NEG_Y * 31)));
+        assert_eq!(water.flows.len(), 30);
     }
 
     #[test]
@@ -161,12 +152,16 @@ mod tests {
             }
         }
         water.refresh(&mut world, &mut tree);
-        assert_eq!(water.flows[&(IVec3::NEG_Y * 2)].level, 8);
+        assert_eq!(water.flows[&(IVec3::NEG_Y * 2)].level, 29);
         let side = IVec3::NEG_Y * 2 + IVec3::X;
-        assert_eq!(water.flows[&side].level, 7);
+        assert_eq!(water.flows[&side].level, 9);
         assert!(!water.flows[&side].falling);
         assert_eq!(world.blocks[&side].kind, BlockKind::Water);
-        assert!(!water.flows.contains_key(&(IVec3::NEG_Y * 2 + IVec3::X * 8)));
+        assert!(
+            !water
+                .flows
+                .contains_key(&(IVec3::NEG_Y * 2 + IVec3::X * 10))
+        );
 
         world.blocks.insert(IVec3::NEG_Y, BlockKind::Stone.into());
         world.revision += 1;
@@ -176,7 +171,7 @@ mod tests {
             water
                 .flows
                 .get(&(IVec3::NEG_Y * 2))
-                .is_none_or(|f| f.level < 8)
+                .is_none_or(|f| !f.falling || f.level < 29)
         );
         world.blocks.remove(&IVec3::ZERO);
         world.revision += 1;
@@ -198,7 +193,7 @@ mod tests {
         water.refresh(&mut world, &mut tree);
         assert_eq!(world.blocks[&IVec3::NEG_Y].kind, BlockKind::Water);
         assert_eq!(world.blocks[&IVec3::X].kind, BlockKind::Stone);
-        assert_eq!(water.flows[&(IVec3::NEG_Y * 2)].level, 9);
+        assert_eq!(water.flows[&(IVec3::NEG_Y * 2)].level, 30);
         assert!(!water.flows.contains_key(&IVec3::X));
 
         let bottom = IVec3::new(0, -62, 0);

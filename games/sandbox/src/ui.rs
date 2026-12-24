@@ -124,20 +124,28 @@ pub fn draw(mut contexts: EguiContexts, mut state: ResMut<Build>) -> Result {
                     });
                     ui.label("Choose a slot with 1–9, then click a block to assign it.");
                     ui.add_space(6.);
-                    let w = ((screen.width() - 76.) / 6.).clamp(32., 82.);
-                    for row in ITEMS.chunks(6) {
-                        ui.horizontal(|ui| {
-                            for &kind in row {
-                                ui.vertical(|ui| {
-                                    ui.set_width(w);
-                                    if tile(ui, kind, w.min(58.), b.slots[b.slot] == kind, "") {
-                                        b.slots[b.slot] = kind;
+                    let columns = ((screen.width() - 32.) / 90.).floor().clamp(3., 7.) as usize;
+                    let w = ((screen.width() - 32.) / columns as f32 - 8.).clamp(32., 82.);
+                    let available = (screen.height() - 215.).max(100.);
+                    let rows = ITEMS.len().div_ceil(columns);
+                    let icon = (available / rows as f32 - 24.).clamp(32., 58.).min(w);
+                    egui::ScrollArea::vertical()
+                        .max_height(available)
+                        .show(ui, |ui| {
+                            for row in ITEMS.chunks(columns) {
+                                ui.horizontal(|ui| {
+                                    for &kind in row {
+                                        ui.vertical(|ui| {
+                                            ui.set_width(w);
+                                            if tile(ui, kind, icon, b.slots[b.slot] == kind, "") {
+                                                b.slots[b.slot] = kind;
+                                            }
+                                            ui.small(kind.name());
+                                        });
                                     }
-                                    ui.small(kind.name());
                                 });
                             }
                         });
-                    }
                 });
             });
     } else {

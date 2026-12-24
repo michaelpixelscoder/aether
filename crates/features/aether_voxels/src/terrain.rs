@@ -89,9 +89,10 @@ pub fn surfaces(blocks: &HashMap<IVec3, Block>, displace: bool) -> Terrain {
         if matches!(block.kind, WoodenPlank | Glass) {
             continue;
         }
-        let covered = blocks.contains_key(&(cell + IVec3::Y));
+        let solid = |p| blocks.get(&p).is_some_and(|b| !crate::water::liquid(b));
+        let covered = solid(cell + IVec3::Y);
         for n in IVec3::AXES.into_iter().flat_map(|a| [a, -a]) {
-            if blocks.contains_key(&(cell + n)) {
+            if solid(cell + n) {
                 continue;
             }
             let center = cell.as_vec3() + n.as_vec3() * 0.5;

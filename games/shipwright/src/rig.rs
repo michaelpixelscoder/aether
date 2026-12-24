@@ -212,7 +212,16 @@ impl Part {
     }
 }
 
+/// Points are local to the target voxel entity, or body-local on the grid.
+#[derive(Clone, Copy, Debug)]
+pub struct Pin {
+    pub body: Entity,
+    pub target: Option<usize>,
+    pub point: Vec3,
+}
+
 pub struct Part {
+    pub pins: [Option<Pin>; 2],
     pub pose: Transform,
     pub sheet: Option<Pattern>,
     pub graph: FlexibleGraph,
@@ -223,6 +232,7 @@ pub struct Part {
 impl Default for Part {
     fn default() -> Self {
         Self {
+            pins: [None; 2],
             pose: Transform::IDENTITY,
             sheet: None,
             graph: default(),
@@ -347,7 +357,203 @@ fn draw_box(out: &mut SurfaceBatch, pose: Transform, size: Vec3, color: [u8; 3])
         }
     }
 }
+type Rigs<'a> = HashMap<Entity, (&'a mut Tree, Transform)>;
+
+fn world_point(rigs: &Rigs, pin: Pin) -> Option<Vec3> {
+    let (tree, pose) = rigs.get(&pin.body)?;
+    Some(pose.transform_point(tree.pin_position(pin)?))
+}
+
+// A body owns a rope's mesh and graph. Each attachment independently
+// identifies its body and optional free voxel object within that body.
+fn constrain_loads(rigs: &mut Rigs, paused: bool, ship: Entity) {
+    let mut links = Vec::new();
+    for (&owner, (tree, _)) in rigs.iter() {
+        for (line, node) in tree.nodes.iter().enumerate() {
+            let Some(part) = &node.part else { continue };
+            if part.pins.iter().all(Option::is_none) {
+                continue;
+            }
+            let length: f32 = part
+                .graph
+                .constraints
+                .iter()
+                .map(|c| c.distance.rest_length)
+                .sum();
+            let mut pins = part.pins;
+            for (end, pin) in pins.iter_mut().enumerate() {
+                let node = &part.graph.nodes[end * (part.graph.nodes.len() - 1)];
+                if pin.is_none() && node.is_fixed() {
+                    *pin = Some(Pin {
+                        body: owner,
+                        target: None,
+                        point: tree.local_pose(line).transform_point(node.position),
+                    });
+                }
+            }
+            links.push((owner, line, pins, length));
+        }
+    }
+    links.sort_by_key(|&(owner, line, _, _)| (owner, line));
+    // Iterate because several ropes may constrain the same free object.
+    for _ in 0..if paused { 0 } else { 6 } {
+        for &(_, _, pins, length) in &links {
+            let [Some(a), Some(b)] = pins else { continue };
+            if (a.body, a.target) == (b.body, b.target) {
+                continue;
+            }
+            let (Some(start), Some(end)) = (world_point(rigs, a), world_point(rigs, b)) else {
+                continue;
+            };
+            let delta = end - start;
+            if delta.length_squared() <= length * length {
+                continue;
+            }
+            let ids = [a, b].map(|pin| {
+                let i = pin.target?;
+                rigs[&pin.body].0.nodes[i]
+                    .part
+                    .as_ref()?
+                    .dynamic
+                    .then_some((pin.body, i))
+            });
+            let count = ids.iter().flatten().count();
+            if count == 0 {
+                // A moored hull can translate. The island remains the world reference.
+                // A free dynamic load takes the correction instead of moving its ship.
+                if a.body != b.body && (a.body == ship || b.body == ship) {
+                    let sign = if a.body == ship { 1. } else { -1. };
+                    rigs.get_mut(&ship).unwrap().1.translation +=
+                        delta.normalize_or_zero() * (sign * (delta.length() - length));
+                }
+                continue;
+            }
+            let [va, vb] = ids.map(|id| {
+                id.map_or(Vec3::ZERO, |(body, i)| {
+                    let (tree, tr) = &rigs[&body];
+                    tr.rotation * tree.nodes[i].part.as_ref().unwrap().velocity
+                })
+            });
+            let n = delta.normalize_or_zero();
+            let speed = (vb - va).dot(n).max(0.);
+            for (id, sign) in ids.into_iter().zip([1., -1.]) {
+                let Some((body, i)) = id else { continue };
+                let (tree, tr) = rigs.get_mut(&body).unwrap();
+                let frame = tree.local_pose(tree.nodes[i].parent.unwrap());
+                let load = tree.nodes[i].part.as_mut().unwrap();
+                let axis = tr.rotation.inverse() * n * (sign / count as f32);
+                load.pose.translation +=
+                    frame.rotation.inverse() * axis * (delta.length() - length);
+                load.velocity += axis * speed;
+            }
+        }
+    }
+    for (owner, line, pins, _) in links {
+        let points = pins.map(|pin| pin.and_then(|p| world_point(rigs, p)));
+        let (tree, tr) = rigs.get_mut(&owner).unwrap();
+        let pose = *tr * tree.local_pose(line);
+        let part = tree.nodes[line].part.as_mut().unwrap();
+        let graph = &mut part.graph;
+        let last = graph.nodes.len() - 1;
+        let mut shifts = [Vec3::ZERO; 2];
+        for (end, point) in points.into_iter().enumerate() {
+            let Some(point) = point else { continue };
+            let local = pose.rotation.inverse() * (point - pose.translation);
+            shifts[end] = local - graph.nodes[end * last].position;
+            graph.set_fixed_position(end * last, local);
+        }
+        // Keep the entire span attached during a paused gizmo drag.
+        if paused || !part.dynamic {
+            for i in 1..last {
+                let shift = shifts[0].lerp(shifts[1], i as f32 / last as f32);
+                graph.nodes[i].position += shift;
+                graph.nodes[i].previous_position += shift;
+            }
+        }
+    }
+}
+
 impl Tree {
+    pub fn is_rope(&self, id: usize) -> bool {
+        self.nodes[id]
+            .part
+            .as_ref()
+            .and_then(|p| p.sheet.as_ref())
+            .is_some_and(|s| s.height == 1)
+    }
+
+    pub fn pin_position(&self, pin: Pin) -> Option<Vec3> {
+        let Some(id) = pin.target else {
+            return Some(pin.point);
+        };
+        let part = self.nodes.get(id)?.part.as_ref()?;
+        if part.voxels.is_empty() {
+            return None;
+        }
+        Some(self.local_pose(id).transform_point(pin.point))
+    }
+
+    // All transforms are rigid, so distances are comparable in local space.
+    pub fn pick_pin(
+        &self,
+        body: Entity,
+        origin: Vec3,
+        ray: Vec3,
+        mut limit: f32,
+    ) -> Option<(f32, Pin)> {
+        let mut result = None;
+        for (id, node) in self.nodes.iter().enumerate() {
+            let Some(part) = &node.part else { continue };
+            if part.voxels.is_empty() {
+                continue;
+            }
+            let pose = self.local_pose(id);
+            let inv = pose.rotation.inverse();
+            let cells = part.voxels.iter().copied().collect();
+            if let Some((d, h)) = aether_voxels::trace_filtered(
+                inv * (origin - pose.translation),
+                inv * ray,
+                &cells,
+                limit,
+                |_| true,
+            ) {
+                result = Some((
+                    d,
+                    Pin {
+                        body,
+                        target: Some(id),
+                        point: h.cell.as_vec3() + h.normal.as_vec3() * 0.5,
+                    },
+                ));
+                limit = d;
+            }
+        }
+        result
+    }
+
+    pub fn bind(&mut self, line: usize, end: usize, pin: Option<Pin>) {
+        let part = self.nodes[line].part.as_mut().unwrap();
+        part.pins[end] = pin;
+        part.dynamic = true;
+        let i = end * (part.graph.nodes.len() - 1);
+        let node = &mut part.graph.nodes[i];
+        *node = if pin.is_some() {
+            FlexibleNode::fixed(node.position)
+        } else {
+            FlexibleNode::dynamic(node.position, 0.12)
+        };
+        part.graph.invalidate_solver_cache();
+    }
+
+    #[cfg(test)]
+    fn constrain_loads(&mut self) {
+        constrain_loads(
+            &mut HashMap::from([(Entity::PLACEHOLDER, (self, Transform::IDENTITY))]),
+            false,
+            Entity::PLACEHOLDER,
+        );
+    }
+
     // Test the same oriented tile and rope segment boxes that are drawn this frame.
     pub fn pick_part(&self, origin: Vec3, direction: Vec3, mut limit: f32) -> Option<(f32, usize)> {
         let mut hit = None;
@@ -501,7 +707,7 @@ pub(super) fn rigid_meshes(
 pub fn render(
     debug: Res<DebugState>,
     mut commands: Commands,
-    mut bodies: Query<(Entity, &mut Body, &Transform)>,
+    mut bodies: Query<(Entity, &mut Body, &mut Transform)>,
     sel: Res<Selection>,
     scenes: Res<harbor::Scenes>,
     time: Res<Time>,
@@ -519,17 +725,39 @@ pub fn render(
     sim.elapsed += dt;
     let wind =
         Vec3::new(-1., 0., 0.35).normalize() * sim.wind * (1. + 0.22 * (sim.elapsed * 1.7).sin());
-    for (id, mut body, tr) in &mut bodies {
-        let Body { world, editor, .. } = &mut *body;
-        let t = &mut editor.tree;
-        let solid: Vec<_> = (0..t.nodes.len())
-            .map(|i| t.path(i).all(|j| t.nodes[j].collide))
-            .collect();
-        let mut cloth = SurfaceBatch::default();
-        let mut rope = SurfaceBatch::default();
-        if id == sel.ship || scenes.island {
+    let visible = |id| id == sel.ship || scenes.island;
+    for flexible in [false, true] {
+        if flexible {
+            let mut rigs = bodies
+                .iter_mut()
+                .filter(|(id, _, _)| visible(*id))
+                .map(|(id, body, tr)| (id, (&mut body.into_inner().editor.tree, *tr)))
+                .collect();
+            constrain_loads(&mut rigs, dt == 0., sel.ship);
+            let hull = rigs.get(&sel.ship).map(|(_, tr)| tr.translation);
+            drop(rigs);
+            if let Some(position) = hull
+                && let Ok((_, _, mut pose)) = bodies.get_mut(sel.ship)
+                && pose.translation != position
+            {
+                pose.translation = position;
+            }
+        }
+        for (id, mut body, tr) in &mut bodies {
+            if !visible(id) {
+                continue;
+            }
+            let Body { world, editor, .. } = &mut *body;
+            let t = &mut editor.tree;
+            let solid: Vec<_> = (0..t.nodes.len())
+                .map(|i| t.path(i).all(|j| t.nodes[j].collide))
+                .collect();
             for i in 0..t.nodes.len() {
-                if t.nodes[i].part.is_none() {
+                if t.nodes[i]
+                    .part
+                    .as_ref()
+                    .is_none_or(|p| p.sheet.is_some() != flexible)
+                {
                     continue;
                 }
                 let frame = t.local_pose(t.nodes[i].parent.unwrap());
@@ -546,7 +774,22 @@ pub fn render(
                     solid[i].then_some(&grid),
                     dt,
                 );
+            }
+        }
+    }
+    for (id, body, _) in &bodies {
+        let t = &body.editor.tree;
+        let mut cloth = SurfaceBatch::default();
+        let mut rope = SurfaceBatch::default();
+        if visible(id) {
+            for (i, node) in t.nodes.iter().enumerate() {
+                let Some(part) = node.part.as_ref() else {
+                    continue;
+                };
                 if debug.samples {
+                    continue;
+                }
+                if part.pins.iter().flatten().any(|pin| !visible(pin.body)) {
                     continue;
                 }
                 let Some(sheet) = &part.sheet else { continue };
@@ -555,13 +798,13 @@ pub fn render(
                 } else {
                     &mut cloth
                 };
-                part.boxes(frame * part.pose, |tr, size, color| {
+                part.boxes(t.local_pose(i), |tr, size, color| {
                     draw_box(batch, tr, size, color)
                 });
             }
         }
         for (kind, batch, texture) in [
-            (BlockKind::Canvas, cloth, maps.cloth.clone()),
+            (BlockKind::Canvas, cloth, maps.water.cloth.clone()),
             (
                 BlockKind::Rope,
                 rope,
@@ -737,4 +980,268 @@ fn flexible_settings_survive_library_round_trip() {
     });
     saved.as_object_mut().unwrap().remove("dynamics");
     assert!(serde_json::from_value::<Pattern>(saved).unwrap().valid());
+}
+
+#[test]
+fn custom_object_under_gravity_stays_on_the_line_in_a_rotated_parent() {
+    let mut t = Tree::new("Ship", "Deck");
+    t.attach(
+        "Group",
+        Part {
+            pose: Transform::from_xyz(3., 4., 5.).with_rotation(Quat::from_rotation_y(0.8)),
+            ..default()
+        },
+        true,
+    );
+    t.attach(
+        "Line",
+        Part::span(Vec3::Y * 8., Vec3::ZERO, Pattern::new(12, 1)),
+        false,
+    );
+    let line = t.focus;
+    t.attach(
+        "Cargo",
+        Part {
+            dynamic: true,
+            pose: Transform::from_xyz(0., -0.5, 0.),
+            voxels: vec![
+                (IVec3::ZERO, BlockKind::Stone.into()),
+                (IVec3::NEG_Y, BlockKind::WoodenPlank.into()),
+            ],
+            ..default()
+        },
+        false,
+    );
+    let load = t.focus;
+    let frame = t.local_pose(t.nodes[load].parent.unwrap());
+    let (_, pin) = t
+        .pick_pin(Entity::PLACEHOLDER, Vec3::Y * 2., Vec3::NEG_Y, 10.)
+        .unwrap();
+    assert_eq!(pin.target, Some(load));
+    t.bind(line, 1, Some(pin));
+    assert!(t.pin_position(pin).unwrap().length() < 1e-4);
+    for _ in 0..120 {
+        t.nodes[load].part.as_mut().unwrap().simulate(
+            frame,
+            Vec3::NEG_Y * 9.81,
+            Vec3::ZERO,
+            None,
+            1. / 60.,
+        );
+        t.constrain_loads();
+    }
+    let end = t.nodes[line]
+        .part
+        .as_ref()
+        .unwrap()
+        .graph
+        .nodes
+        .last()
+        .unwrap()
+        .position;
+    assert!(
+        t.local_pose(line)
+            .transform_point(end)
+            .distance(t.pin_position(pin).unwrap())
+            < 1e-4
+    );
+    assert!((t.pin_position(pin).unwrap().y + 0.64).abs() < 1e-4);
+    t.bind(line, 1, None);
+    assert!(
+        !t.nodes[line]
+            .part
+            .as_ref()
+            .unwrap()
+            .graph
+            .nodes
+            .last()
+            .unwrap()
+            .is_fixed()
+    );
+}
+
+#[test]
+fn shared_load_and_two_movable_ends_keep_local_pins() {
+    let mut t = Tree::new("Ship", "Deck");
+    let mut cargo = |x| {
+        t.attach(
+            "Cargo",
+            Part {
+                pose: Transform::from_xyz(x, 0., 0.),
+                dynamic: true,
+                voxels: vec![(IVec3::ZERO, BlockKind::Iron.into())],
+                ..default()
+            },
+            false,
+        );
+        t.focus
+    };
+    let a = cargo(-4.);
+    let b = cargo(4.);
+    t.attach(
+        "Tow",
+        Part::span(Vec3::ZERO, Vec3::X * 4., Pattern::new(6, 1)),
+        false,
+    );
+    let line = t.focus;
+    let left = Pin {
+        body: Entity::PLACEHOLDER,
+        target: Some(a),
+        point: Vec3::X * 0.5,
+    };
+    let right = Pin {
+        body: Entity::PLACEHOLDER,
+        target: Some(b),
+        point: Vec3::NEG_X * 0.5,
+    };
+    t.bind(line, 0, Some(left));
+    t.bind(line, 1, Some(right));
+    t.constrain_loads();
+    let x = t.pin_position(left).unwrap().x;
+    assert!((x + 2.16).abs() < 1e-4);
+    assert!((x + t.pin_position(right).unwrap().x).abs() < 1e-4);
+    t.attach(
+        "Stay",
+        Part::span(Vec3::Y * 3., Vec3::ZERO, Pattern::new(5, 1)),
+        false,
+    );
+    let stay = t.focus;
+    t.bind(stay, 1, Some(right));
+    t.nodes[b]
+        .part
+        .as_mut()
+        .unwrap()
+        .voxels
+        .push((IVec3::Y, BlockKind::Stone.into()));
+    t.constrain_loads();
+    assert!(t.pin_position(right).unwrap().distance(Vec3::Y * 3.) <= 3.241);
+    for id in [stay, line] {
+        let tip = t.nodes[id]
+            .part
+            .as_ref()
+            .unwrap()
+            .graph
+            .nodes
+            .last()
+            .unwrap()
+            .position;
+        assert!(
+            t.local_pose(id)
+                .transform_point(tip)
+                .distance(t.pin_position(right).unwrap())
+                < 1e-4
+        );
+    }
+    t.bind(stay, 1, None);
+    assert_eq!(
+        t.nodes[line].part.as_ref().unwrap().pins[1].unwrap().target,
+        Some(b)
+    );
+}
+
+#[test]
+fn mooring_follows_rotated_grids_and_limits_only_a_connected_ship() {
+    let mut world = World::new();
+    let ship = world.spawn_empty().id();
+    let island = world.spawn_empty().id();
+    let mut hull = Tree::new("Ship", "Deck");
+    let mut shore = Tree::new("Island", "Pier");
+    let dock = Transform::from_xyz(24., 1., -3.).with_rotation(Quat::from_rotation_y(0.7));
+    let berth = Transform::from_xyz(18., 2., -7.).with_rotation(Quat::from_rotation_y(-0.2));
+    let a = Pin {
+        body: island,
+        target: None,
+        point: Vec3::X,
+    };
+    let b = Pin {
+        body: ship,
+        target: None,
+        point: Vec3::Z,
+    };
+    let local = berth.rotation.inverse() * (dock.transform_point(a.point) - berth.translation);
+    hull.attach(
+        "Mooring",
+        Part::span(local, b.point, Pattern::new(12, 1)),
+        false,
+    );
+    let line = hull.focus;
+    hull.bind(line, 0, Some(a));
+    hull.bind(line, 1, Some(b));
+    let mut rigs = HashMap::from([(ship, (&mut hull, berth)), (island, (&mut shore, dock))]);
+    rigs.get_mut(&ship).unwrap().1.translation.x -= 20.;
+    let reach = local.distance(b.point) * 1.08;
+    for paused in [true, false] {
+        constrain_loads(&mut rigs, paused, ship);
+        let (tree, tr) = &rigs[&ship];
+        let pose = *tr * tree.local_pose(line);
+        let graph = &tree.nodes[line].part.as_ref().unwrap().graph;
+        for (i, pin) in [(0, a), (11, b)] {
+            assert!(
+                pose.transform_point(graph.nodes[i].position)
+                    .distance(world_point(&rigs, pin).unwrap())
+                    < 1e-4
+            );
+        }
+        let distance = world_point(&rigs, a)
+            .unwrap()
+            .distance(world_point(&rigs, b).unwrap());
+        if paused {
+            assert!(distance > reach);
+        } else {
+            assert!((distance - reach).abs() < 1e-4);
+        }
+    }
+    rigs.get_mut(&ship).unwrap().0.bind(line, 0, None);
+    rigs.get_mut(&ship).unwrap().1.translation.x -= 7.;
+    let released = rigs[&ship].1;
+    constrain_loads(&mut rigs, false, ship);
+    assert_eq!(released, rigs[&ship].1);
+}
+
+#[test]
+fn cross_body_loads_with_identical_node_indices_share_tension_in_world_space() {
+    let mut world = World::new();
+    let ship = world.spawn_empty().id();
+    let island = world.spawn_empty().id();
+    let cargo = || {
+        let mut t = Tree::new("Body", "Grid");
+        t.attach(
+            "Cargo",
+            Part {
+                dynamic: true,
+                voxels: vec![(IVec3::ZERO, BlockKind::Stone.into())],
+                ..default()
+            },
+            false,
+        );
+        t
+    };
+    let mut hull = cargo();
+    let mut shore = cargo();
+    let a = Pin {
+        body: ship,
+        target: Some(hull.focus),
+        point: Vec3::ZERO,
+    };
+    let b = Pin {
+        body: island,
+        target: Some(shore.focus),
+        point: Vec3::ZERO,
+    };
+    assert_eq!(a.target, b.target);
+    shore.attach(
+        "Tow",
+        Part::span(Vec3::ZERO, Vec3::X * 4., Pattern::new(5, 1)),
+        false,
+    );
+    shore.bind(shore.focus, 0, Some(a));
+    shore.bind(shore.focus, 1, Some(b));
+    let pose = Transform::from_xyz(8., 0., 0.).with_rotation(Quat::from_rotation_y(1.3));
+    let mut rigs = HashMap::from([
+        (ship, (&mut hull, Transform::IDENTITY)),
+        (island, (&mut shore, pose)),
+    ]);
+    constrain_loads(&mut rigs, false, ship);
+    assert!(world_point(&rigs, a).unwrap().distance(Vec3::X * 1.84) < 1e-4);
+    assert!(world_point(&rigs, b).unwrap().distance(Vec3::X * 6.16) < 1e-4);
 }

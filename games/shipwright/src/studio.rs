@@ -16,6 +16,8 @@ enum Action {
     Rotate,
     Delete,
     Extract,
+    Detach(bool),
+    Release(usize, usize),
     Group,
     EntityGroup,
     Copy(usize),
@@ -42,7 +44,9 @@ pub struct Studio {
     pub hover_part: Option<usize>,
     pub gizmo: Option<gizmo::Gizmo>,
     pub placing: Option<rig::Pattern>,
-    pub pin: Option<Vec3>,
+    pub pin: Option<rig::Pin>,
+    pub hover_pin: Option<rig::Pin>,
+    pub rebind: Option<(usize, usize)>,
     cloud: library::Cloud,
     brush: [u8; 3],
     dimensions: [usize; 2],
@@ -78,6 +82,8 @@ impl Default for Studio {
             gizmo: None,
             placing: None,
             pin: None,
+            hover_pin: None,
+            rebind: None,
             cloud: default(),
             brush: [240, 170, 56],
             dimensions: [12, 8],
@@ -115,6 +121,8 @@ impl Studio {
         self.gizmo = None;
         self.placing = None;
         self.pin = None;
+        self.rebind = None;
+        self.hover_pin = None;
         self.armed = None;
         self.held = None;
     }
@@ -252,6 +260,10 @@ pub fn actions(
     }
     status.0.clear();
     match action {
+        Action::Release(line, end) => {
+            s.cancel();
+            t.bind(line, end, None);
+        }
         Action::Frame => {
             let b = t.bounds();
             if b.count == 0 {
@@ -287,7 +299,12 @@ pub fn actions(
                 }
                 Asset {
                     name,
-                    cells: part.voxels.clone(),
+                    cells: part
+                        .voxels
+                        .iter()
+                        .copied()
+                        .filter(|(p, _)| t.picked.is_empty() || t.picked.contains(p))
+                        .collect(),
                     pattern: part.sheet.clone(),
                     custom: true,
                     key: String::new(),
@@ -387,14 +404,35 @@ pub fn actions(
             w.revision = rev;
             *e = EditorState { tree, ..default() };
         }
+        Action::Detach(dynamic) if sel.editing => {
+            if let Err(message) = hierarchy::detach(w, e, dynamic) {
+                status.0 = message.into();
+            } else {
+                s.select = false;
+                status.0 = if dynamic {
+                    "Dynamic voxels · Start simulation in Dynamic".into()
+                } else {
+                    "Free voxels · Choose Static or Dynamic in Details".into()
+                };
+            }
+        }
         Action::Undo if sel.editing => undo(w, e),
         Action::Redo if sel.editing => redo(w, e),
         Action::Paint | Action::Rotate | Action::Delete | Action::Extract if sel.editing => {
+            let mut local = t.free_grid();
+            if local.is_some()
+                && (action == Action::Extract
+                    || action == Action::Paint
+                        && matches!(e.material, BlockKind::Water | BlockKind::Foam))
+            {
+                return;
+            }
+            let w = local.as_mut().unwrap_or(w);
             if t.picked.is_empty() || action == Action::Delete && t.picked.len() == w.blocks.len() {
                 return;
             }
             let owner = if action == Action::Extract {
-                Some(t.add(t.parent(), "New entity", false))
+                Some(t.add(t.parent(), "Grid item", false))
             } else {
                 None
             };
@@ -600,7 +638,8 @@ fn branch(
         }
     }
 }
-fn details(ui: &mut Ui, body: &mut Body, s: &mut Studio, editing: bool) {
+fn details(ui: &mut Ui, body: &mut Body, s: &mut Studio, sel: &Selection) {
+    let editing = sel.editing;
     let t = &mut body.editor.tree;
     let id = t.focus;
     ui.horizontal(|ui| {
@@ -621,7 +660,7 @@ fn details(ui: &mut Ui, body: &mut Body, s: &mut Studio, editing: bool) {
             } else if t.nodes[id].group {
                 "Voxel group"
             } else {
-                "Entity"
+                "Grid item"
             },
         );
     });
@@ -671,9 +710,85 @@ fn details(ui: &mut Ui, body: &mut Body, s: &mut Studio, editing: bool) {
             ui.selectable_value(&mut part.dynamic, true, "Dynamic");
         } else if n.part.is_none() {
             ui.label("Static grid")
-                .on_hover_text("Use a free entity for independent motion");
+                .on_hover_text("Grid items share the parent grid and transform");
+            if editing
+                && (!n.group || !t.picked.is_empty())
+                && ui
+                    .button("Make dynamic")
+                    .on_hover_text("Detach the selection as free voxels and enable gravity")
+                    .clicked()
+            {
+                s.action = Action::Detach(true);
+            }
         }
     });
+    if t.is_rope(id) {
+        for end in 0..2 {
+            let rope = t.nodes[id].part.as_ref().unwrap();
+            let pin = rope.pins[end];
+            let fixed = rope.graph.nodes[end * (rope.graph.nodes.len() - 1)].is_fixed();
+            let name = match pin {
+                Some(p) if p.body != sel.active => {
+                    if p.body == sel.ship {
+                        "Ship"
+                    } else {
+                        "Island"
+                    }
+                }
+                Some(p) => p
+                    .target
+                    .and_then(|i| t.nodes.get(i))
+                    .map_or("Grid", |n| n.name.as_str()),
+                None if fixed => "Fixed",
+                None => "Free",
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "{} · {}",
+                    if end == 0 { "Start" } else { "End" },
+                    name
+                ));
+                if ui.button("Pick face").clicked() {
+                    s.cancel();
+                    s.placing = rope.sheet.clone();
+                    s.rebind = Some((id, end));
+                }
+                if fixed && ui.button("Release").clicked() {
+                    s.action = Action::Release(id, end);
+                }
+            });
+        }
+    } else if t.nodes[id]
+        .part
+        .as_ref()
+        .is_some_and(|p| !p.voxels.is_empty())
+    {
+        if ui
+            .button("Connect rope")
+            .on_hover_text("Click a face on each object or support")
+            .clicked()
+        {
+            s.cancel();
+            s.placing = Some(rig::Pattern::new(s.dimensions[0], 1));
+        }
+        for (i, node) in t.nodes.iter().enumerate() {
+            let Some(part) = &node.part else { continue };
+            for (end, pin) in part.pins.iter().enumerate() {
+                if pin.is_some_and(|pin| pin.body == sel.active && pin.target == Some(id))
+                    && ui
+                        .button(format!(
+                            "Release {} #{} · {}",
+                            node.name,
+                            i,
+                            if end == 0 { "start" } else { "end" }
+                        ))
+                        .clicked()
+                {
+                    s.action = Action::Release(i, end);
+                }
+            }
+        }
+    }
     if let Some(part) = t.nodes[id].part.as_mut() {
         ui.horizontal(|ui| {
             for v in [
@@ -725,6 +840,26 @@ fn details(ui: &mut Ui, body: &mut Body, s: &mut Studio, editing: bool) {
                     }
                 });
         }
+        if editing && !part.voxels.is_empty() {
+            ui.label(format!(
+                "{} voxels · {} selected",
+                part.voxels.len(),
+                t.picked.len()
+            ));
+            if !t.picked.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for (label, a) in [
+                        ("Paint", Action::Paint),
+                        ("Rotate", Action::Rotate),
+                        ("Delete", Action::Delete),
+                    ] {
+                        if ui.button(label).clicked() {
+                            s.action = a;
+                        }
+                    }
+                });
+            }
+        }
         ui.label(if editing {
             "G  Move     R  Rotate"
         } else {
@@ -773,7 +908,8 @@ fn details(ui: &mut Ui, body: &mut Body, s: &mut Studio, editing: bool) {
                 ("Paint", Action::Paint),
                 ("Rotate", Action::Rotate),
                 ("Delete", Action::Delete),
-                ("New entity", Action::Extract),
+                ("Separate as free voxels", Action::Detach(false)),
+                ("Group on grid", Action::Extract),
             ] {
                 if ui.button(name).clicked() {
                     s.action = a;
@@ -1004,6 +1140,7 @@ fn palette(ui: &mut Ui, body: &mut Body, s: &mut Studio, editing: bool) {
 }
 
 pub fn ui(
+    immersion: Res<water::underwater::Immersion>,
     mut contexts: EguiContexts,
     mut simulation: ResMut<rig::Simulation>,
     mut camera: Single<(&mut Camera, &GlobalTransform), With<OrbitCamera>>,
@@ -1201,12 +1338,7 @@ pub fn ui(
                             .auto_shrink([false, false])
                             .id_salt("props")
                             .show(ui, |ui| {
-                                details(
-                                    ui,
-                                    &mut bodies.get_mut(sel.active).unwrap().0,
-                                    s,
-                                    sel.editing,
-                                )
+                                details(ui, &mut bodies.get_mut(sel.active).unwrap().0, s, &sel)
                             });
                     });
                 ui.horizontal(|ui| {
@@ -1377,7 +1509,9 @@ pub fn ui(
                         ui.colored_label(
                             ACCENT,
                             if s.placing.is_some() {
-                                if s.pin.is_none() {
+                                if s.rebind.is_some() {
+                                    "Pick a voxel face".into()
+                                } else if s.pin.is_none() {
                                     "Click first pin".into()
                                 } else {
                                     "Click second pin".into()
@@ -1405,6 +1539,7 @@ pub fn ui(
     }
     let r = ctx.available_rect();
     s.rect = r;
+    immersion.paint(ctx, r);
 
     s.blocked = egui::Popup::is_any_open(ctx) || ctx.is_using_pointer();
     let scale = window.scale_factor();
@@ -1431,15 +1566,19 @@ pub fn ui(
             ..default()
         });
     }
+    let world_pin = |pin: rig::Pin| {
+        let (body, pose) = bodies.get(pin.body).ok()?;
+        Some(pose.transform_point(body.editor.tree.pin_position(pin)?))
+    };
+    let first = s.pin.and_then(world_pin);
+    let hover = s.hover_pin.and_then(world_pin);
     let (mut body, mut pose) = bodies.get_mut(sel.active)?;
     if let Some(g) = &mut s.gizmo {
         if gizmo::show(g, ctx, r, &camera.0, camera.1, &mut body, &mut pose) == Some(false) {
             status.0 = "Move blocked by occupied cells or grid boundary".into();
         }
-    } else if let Some(pin) = s.pin
-        && let Ok(p) = camera
-            .0
-            .world_to_viewport(camera.1, pose.transform_point(pin))
+    } else if let Some(pin) = first
+        && let Ok(p) = camera.0.world_to_viewport(camera.1, pin)
     {
         let painter = ctx
             .layer_painter(egui::LayerId::background())
@@ -1449,6 +1588,16 @@ pub fn ui(
         if let Some(q) = ctx.pointer_hover_pos() {
             painter.line_segment([pt, q], egui::Stroke::new(2_f32, ACCENT));
         }
+    }
+    if let Some(pin) = hover
+        && let Ok(p) = camera.0.world_to_viewport(camera.1, pin)
+    {
+        let painter = ctx
+            .layer_painter(egui::LayerId::background())
+            .with_clip_rect(r);
+        let pt = pos2(p.x, p.y);
+        painter.circle_filled(pt, 5., ACCENT);
+        painter.circle_stroke(pt, 6., egui::Stroke::new(1.5_f32, BG));
     }
     if !debug.samples {
         overlay(ctx, s, &camera.0, camera.1, &body, &pose);
@@ -1517,7 +1666,7 @@ fn overlay(
         }
     }
     for &p in tree.picked.iter().take(5000) {
-        if let Some(q) = project(p.as_vec3()) {
+        if let Some(q) = project(tree.local_pose(tree.focus).transform_point(p.as_vec3())) {
             paint.circle_filled(q, 3., ACCENT);
         }
     }

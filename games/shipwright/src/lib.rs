@@ -62,6 +62,7 @@ pub fn configure(app: &mut App) {
     .insert_resource(DebugState::default())
     .init_resource::<harbor::Scenes>()
     .init_resource::<water::Water>()
+    .init_resource::<water::underwater::Immersion>()
     .init_resource::<objects::EditViews>()
     .add_systems(Startup, (setup, objects::spawn))
     .add_systems(
@@ -79,7 +80,9 @@ pub fn configure(app: &mut App) {
             update_hover,
             edit_voxels,
             water::update,
+            water::underwater::update,
             harbor::load,
+            water::render::animate,
             sync_voxel_scene,
             studio::lighting,
             rig::render,
@@ -187,7 +190,13 @@ fn new_ship_world() -> VoxelWorld {
     cloudrunner::build().0
 }
 
-type Edit = Vec<hierarchy::Change>;
+struct Edit {
+    local: Option<usize>,
+    changes: Vec<hierarchy::Change>,
+    // Keep node indices stable for the hierarchy and mesh cache. The part
+    // moves into history while its cells are back on the grid.
+    detached: Option<(usize, Option<Box<rig::Part>>)>,
+}
 
 struct EditorState {
     tree: hierarchy::Tree,
@@ -568,19 +577,37 @@ fn import_blueprint(
     status.0 = "Import is available in the native Shipwright build".into();
 }
 
-fn undo(world: &mut VoxelWorld, editor: &mut EditorState) {
-    if let Some(changes) = editor.undo.pop() {
-        hierarchy::apply(world, &mut editor.tree, &changes, false);
-        editor.redo.push(changes);
-        world.revision += 1;
+fn replay(world: &mut VoxelWorld, editor: &mut EditorState, forward: bool) {
+    let (from, to) = if forward {
+        (&mut editor.redo, &mut editor.undo)
+    } else {
+        (&mut editor.undo, &mut editor.redo)
+    };
+    let Some(mut edit) = from.pop() else { return };
+    let tree = &mut editor.tree;
+    if let Some(id) = edit.local {
+        hierarchy::apply_local(tree, id, &edit.changes, forward);
+        to.push(edit);
+        return;
     }
+    hierarchy::apply(world, tree, &edit.changes, forward);
+    if let Some((id, saved)) = &mut edit.detached {
+        std::mem::swap(saved, &mut tree.nodes[*id].part);
+        if forward {
+            tree.select(*id)
+        } else {
+            tree.select(0);
+            tree.picked.extend(edit.changes.iter().map(|c| c.pos));
+        }
+    }
+    to.push(edit);
+    world.revision += 1;
+}
+fn undo(world: &mut VoxelWorld, editor: &mut EditorState) {
+    replay(world, editor, false)
 }
 fn redo(world: &mut VoxelWorld, editor: &mut EditorState) {
-    if let Some(changes) = editor.redo.pop() {
-        hierarchy::apply(world, &mut editor.tree, &changes, true);
-        editor.undo.push(changes);
-        world.revision += 1;
-    }
+    replay(world, editor, true)
 }
 
 fn orbit_camera(
@@ -677,6 +704,7 @@ fn update_hover(
     };
     *visibility = Visibility::Hidden;
     studio.hover_part = None;
+    studio.hover_pin = None;
     selection.hovered = None;
     bodies.get_mut(selection.active).unwrap().1.editor.hover = None;
     let Some(cursor) = window.cursor_position() else {
@@ -688,20 +716,78 @@ fn update_hover(
     let Ok(ray) = camera.viewport_to_world(cam, cursor) else {
         return;
     };
+    if selection.editing && studio.placing.is_none() {
+        let (id, mut body, pose) = bodies.get_mut(selection.active).unwrap();
+        let tree = &body.editor.tree;
+        if tree.nodes[tree.focus].part.is_some() {
+            let Some(grid) = tree.free_grid() else { return };
+            let frame = *pose * tree.local_pose(tree.focus);
+            let inv = frame.rotation.inverse();
+            let Some((_, hit)) = aether_voxels::trace(
+                inv * (ray.origin - frame.translation),
+                inv * ray.direction.as_vec3(),
+                &grid.blocks,
+            ) else {
+                return;
+            };
+            selection.hovered = Some(id);
+            body.editor.hover = Some(hit);
+            let source = studio.select
+                || keys.any_pressed([KeyCode::AltLeft, KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+            let target = if source {
+                hit.cell
+            } else {
+                hit.cell + hit.normal
+            };
+            if source || !grid.blocks.contains_key(&target) {
+                transform.translation = frame.transform_point(target.as_vec3());
+                transform.rotation = frame.rotation;
+                *visibility = Visibility::Visible;
+            }
+            return;
+        }
+    }
     let voxel = objects::pick(
         ray.origin,
         ray.direction.as_vec3(),
         bodies
             .iter()
             .filter(|(id, _, _)| scenes.island || *id == selection.ship),
+        selection.editing && !studio.select && studio.placing.is_none(),
     );
-    if !selection.editing && studio.placing.is_none() {
-        let mut distance = voxel.map_or(f32::INFINITY, |(id, h)| {
-            let pose = bodies.get(id).unwrap().2;
-            let normal = pose.rotation * h.normal.as_vec3();
-            (pose.transform_point(h.cell.as_vec3()) + normal * 0.5 - ray.origin).dot(normal)
-                / ray.direction.dot(normal)
+    let grid_distance = voxel.map_or(2000., |(other, h)| {
+        let tr = bodies.get(other).unwrap().2;
+        let n = tr.rotation * h.normal.as_vec3();
+        (tr.transform_point(h.cell.as_vec3()) + n * 0.5 - ray.origin).dot(n) / ray.direction.dot(n)
+    });
+    let placing_rope = studio.placing.as_ref().is_some_and(|p| p.height == 1);
+    if placing_rope {
+        let mut limit = grid_distance;
+        studio.hover_pin = voxel.map(|(body, h)| rig::Pin {
+            body,
+            target: None,
+            point: h.cell.as_vec3() + h.normal.as_vec3() * 0.5,
         });
+        for (id, body, pose) in bodies
+            .iter()
+            .filter(|(id, _, _)| scenes.island || *id == selection.ship)
+        {
+            let inv = pose.rotation.inverse();
+            if let Some((distance, pin)) = body.editor.tree.pick_pin(
+                id,
+                inv * (ray.origin - pose.translation),
+                inv * ray.direction.as_vec3(),
+                limit,
+            ) {
+                limit = distance;
+                studio.hover_pin = Some(pin);
+            }
+        }
+        selection.hovered = studio.hover_pin.map(|pin| pin.body);
+        return;
+    }
+    if !selection.editing && studio.placing.is_none() {
+        let mut distance = grid_distance;
         let ship = selection.ship;
         for (id, body, pose) in bodies
             .iter()
@@ -745,7 +831,12 @@ fn update_hover(
     } else {
         hit.cell + hit.normal
     };
-    if (!source && body.world.blocks.contains_key(&target))
+    if (!source
+        && body
+            .world
+            .blocks
+            .get(&target)
+            .is_some_and(|b| !water::liquid(b)))
         || (id == selection.island && !harbor::inside(target))
     {
         return;
@@ -756,12 +847,14 @@ fn update_hover(
 }
 
 fn edit_voxels(
+    water: Res<water::Water>,
     mut studio: ResMut<studio::Studio>,
     time: Res<Time<Real>>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut selection: ResMut<Selection>,
     mut bodies: Query<&mut Body>,
+    poses: Query<&Transform, With<Body>>,
     mut status: ResMut<BlueprintStatus>,
 ) {
     if studio.gizmo.is_some() {
@@ -782,7 +875,15 @@ fn edit_voxels(
             }
             if *secs >= 1. {
                 studio.held = None;
-                apply_click(world, editor, editor.hover.unwrap(), false, true);
+                let mut local = editor.tree.free_grid();
+                apply_click(
+                    local.as_mut().unwrap_or(world),
+                    editor,
+                    editor.hover.unwrap(),
+                    false,
+                    true,
+                    false,
+                );
                 return;
             }
         }
@@ -791,31 +892,68 @@ fn edit_voxels(
         return;
     }
     let Some(id) = selection.hovered else { return };
-    let mut active = bodies.get_mut(selection.active).unwrap();
-    if active.editor.drag_distance > 4. {
+    let owner = selection.active;
+    if bodies.get(owner).unwrap().editor.drag_distance > 4. {
         return;
     }
-    if studio.placing.is_some() {
-        if selection.active != id {
-            status.0 = "Pick both pins on the active body".into();
+    if let Some(pattern) = &studio.placing {
+        if pattern.height != 1 && owner != id {
+            status.0 = "Pick both fabric pins on the active body".into();
             return;
         }
-        let Some(h) = active.editor.hover else { return };
-        let point = h.cell.as_vec3() + h.normal.as_vec3() * 0.62;
-        if let Some(a) = studio.pin {
-            if a.distance(point) < 0.2 {
+        let Some(pin) = studio.hover_pin.or_else(|| {
+            bodies.get(owner).ok()?.editor.hover.map(|h| rig::Pin {
+                body: owner,
+                target: None,
+                point: h.cell.as_vec3() + h.normal.as_vec3() * 0.62,
+            })
+        }) else {
+            return;
+        };
+        if let Some((line, end)) = studio.rebind {
+            bodies
+                .get_mut(owner)
+                .unwrap()
+                .editor
+                .tree
+                .bind(line, end, Some(pin));
+            studio.cancel();
+            status.0 = "Rope attachment updated".into();
+            return;
+        }
+        if let Some(first) = studio.pin {
+            let frame = poses.get(owner).copied().unwrap_or_default();
+            let local = |p: rig::Pin| {
+                let body = bodies.get(p.body).ok()?;
+                let point = body.editor.tree.pin_position(p)?;
+                let pose = poses.get(p.body).copied().unwrap_or_default();
+                Some(frame.rotation.inverse() * (pose.transform_point(point) - frame.translation))
+            };
+            let (Some(a), Some(b)) = (local(first), local(pin)) else {
+                studio.cancel();
+                return;
+            };
+            if a.distance(b) < 0.2 {
                 return;
             }
             let sheet = studio.placing.take().unwrap();
-            let name = if sheet.height == 1 { "Rope" } else { "Fabric" };
-            active
-                .editor
-                .tree
-                .attach(name, rig::Part::span(a, point, sheet), false);
+            let rope = sheet.height == 1;
+            let name = if rope { "Rope" } else { "Fabric" };
+            let mut active = bodies.get_mut(owner).unwrap();
+            let tree = &mut active.editor.tree;
+            tree.attach(name, rig::Part::span(a, b, sheet), false);
+            if rope {
+                for (end, p) in [first, pin].into_iter().enumerate() {
+                    if p.target.is_some() || first.body != pin.body || p.body != owner {
+                        let line = tree.focus;
+                        tree.bind(line, end, Some(p));
+                    }
+                }
+            }
             status.0 = format!("Created {name}");
             studio.cancel();
         } else {
-            studio.pin = Some(point)
+            studio.pin = Some(pin);
         }
         return;
     }
@@ -835,9 +973,32 @@ fn edit_voxels(
     if selection.active != id {
         return;
     }
+    let mut active = bodies.get_mut(owner).unwrap();
     let Body { world, editor, .. } = &mut *active;
     let Some(hit) = editor.hover else { return };
     let removing = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    if let Some(mut local) = editor.tree.free_grid() {
+        if studio.armed.is_some() {
+            status.0 = "Select the ship or island to place a grid asset".into();
+        } else if studio.select {
+            editor.tree.pick(
+                &local,
+                hit.cell,
+                removing,
+                keys.pressed(KeyCode::Space),
+                keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]),
+            );
+        } else {
+            let rotate = editor.rotate_click || keys.pressed(KeyCode::AltLeft);
+            if !rotate && !removing && matches!(editor.material, BlockKind::Water | BlockKind::Foam)
+            {
+                status.0 = "Water belongs to the simulation grid".into();
+                return;
+            }
+            apply_click(&mut local, editor, hit, rotate, removing, false);
+        }
+        return;
+    }
     if let Some(index) = studio.armed {
         status.0 = studio.assets[index].place(world, editor, hit, id == selection.island);
         studio.cancel();
@@ -858,7 +1019,8 @@ fn edit_voxels(
         status.0 = "Island boundary reached".into();
         return;
     }
-    apply_click(world, editor, hit, rotate, removing);
+    let derived = id == selection.island && water.flows.contains_key(&(hit.cell + hit.normal));
+    apply_click(world, editor, hit, rotate, removing, derived);
 }
 
 fn apply_click(
@@ -867,6 +1029,7 @@ fn apply_click(
     hit: Hit,
     rotate: bool,
     removing: bool,
+    derived: bool,
 ) {
     let Some(&source) = world.blocks.get(&hit.cell) else {
         return;
@@ -887,12 +1050,17 @@ fn apply_click(
         (hit.cell, before, None)
     } else {
         let target = hit.cell + hit.normal;
-        if world.blocks.contains_key(&target) {
+        let displaced = world.blocks.get(&target);
+        if displaced.is_some_and(|b| !water::liquid(b)) {
             return;
         }
         (
             target,
-            None,
+            // Generated flow is recreated by the solver on undo. Restoring it
+            // as an authored block would turn a temporary stream into a spring.
+            displaced
+                .filter(|_| !derived)
+                .map(|&b| (b, editor.tree.owner(target))),
             Some((
                 Block {
                     kind: editor.material,
@@ -1309,7 +1477,7 @@ mod tests {
             normal: IVec3::Z,
         };
         for axis in [GrainAxis::Y, GrainAxis::Z, GrainAxis::X] {
-            apply_click(&mut world, &mut editor, hit, true, false);
+            apply_click(&mut world, &mut editor, hit, true, false, false);
             assert_eq!(world.blocks.len(), 1);
             assert_eq!(
                 world.blocks[&hit.cell],
@@ -1318,7 +1486,7 @@ mod tests {
                     axis
                 }
             );
-            apply_click(&mut world, &mut editor, hit, false, false);
+            apply_click(&mut world, &mut editor, hit, false, false, false);
             assert_eq!(
                 world.blocks[&IVec3::Z],
                 Block {
@@ -1381,6 +1549,7 @@ mod tests {
             },
             false,
             true,
+            false,
         );
         undo(&mut world, &mut editor);
         assert_eq!(world.blocks, original);

@@ -75,7 +75,17 @@ impl Tree {
     pub fn path(&self, id: usize) -> impl Iterator<Item = usize> + '_ {
         std::iter::successors(Some(id), |&i| self.nodes[i].parent)
     }
+    pub fn free_grid(&self) -> Option<VoxelWorld> {
+        let part = self.nodes.get(self.focus)?.part.as_ref()?;
+        (!part.voxels.is_empty()).then(|| VoxelWorld {
+            blocks: part.voxels.iter().copied().collect(),
+            revision: 0,
+        })
+    }
     pub fn contains(&self, p: IVec3) -> bool {
+        if let Some(part) = &self.nodes[self.focus].part {
+            return !part.voxels.is_empty();
+        }
         self.focus == 0 || self.path(self.owner(p)).any(|i| i == self.focus)
     }
     pub fn parent(&self) -> usize {
@@ -99,14 +109,27 @@ impl Tree {
         self.picked.clear();
         self.anchor = None;
     }
+    pub fn include_flow(&mut self, p: IVec3, owner: usize, revision: u64) {
+        if self.revision != Some(revision) {
+            return;
+        }
+        let mut current = Some(owner);
+        while let Some(i) = current {
+            self.nodes[i].bounds.add(p);
+            current = self.nodes[i].parent;
+        }
+    }
     pub fn refresh(&mut self, w: &VoxelWorld) {
         if self.revision == Some(w.revision) {
             return;
         }
         self.revision = Some(w.revision);
-        self.picked.retain(|p| w.blocks.contains_key(p));
-        if self.anchor.is_some_and(|p| !w.blocks.contains_key(&p)) {
-            self.anchor = None;
+        // Selection coordinates belong to the focused object's grid.
+        if self.nodes[self.focus].part.is_none() {
+            self.picked.retain(|p| w.blocks.contains_key(p));
+            if self.anchor.is_some_and(|p| !w.blocks.contains_key(&p)) {
+                self.anchor = None;
+            }
         }
         for n in &mut self.nodes {
             n.bounds = default();
@@ -189,19 +212,179 @@ pub fn apply(w: &mut VoxelWorld, t: &mut Tree, changes: &[Change], forward: bool
         }
     }
 }
+pub fn apply_local(t: &mut Tree, id: usize, changes: &[Change], forward: bool) {
+    let part = t.nodes[id].part.as_mut().unwrap();
+    let mut cells: HashMap<_, _> = part.voxels.drain(..).collect();
+    for c in changes {
+        if let Some((b, _)) = if forward { c.after } else { c.before } {
+            cells.insert(c.pos, b);
+        } else {
+            cells.remove(&c.pos);
+        }
+    }
+    if t.focus == id {
+        t.picked.retain(|p| cells.contains_key(p));
+        t.anchor = t.anchor.filter(|p| cells.contains_key(p));
+    }
+    part.voxels.extend(cells);
+}
 pub fn commit(w: &mut VoxelWorld, e: &mut EditorState, changes: Vec<Change>) {
     if changes.is_empty() {
         return;
     }
-    apply(w, &mut e.tree, &changes, true);
-    e.undo.push(changes);
+    let local = e
+        .tree
+        .nodes
+        .get(e.tree.focus)
+        .and_then(|n| n.part.as_ref())
+        .filter(|part| !part.voxels.is_empty())
+        .map(|_| e.tree.focus);
+    if let Some(id) = local {
+        apply_local(&mut e.tree, id, &changes, true);
+    } else {
+        apply(w, &mut e.tree, &changes, true);
+        w.revision += 1;
+    }
+    e.undo.push(Edit {
+        changes,
+        local,
+        detached: None,
+    });
     e.redo.clear();
-    w.revision += 1;
+}
+
+/// Extract in body-local space so the new rigid part starts exactly where
+/// the selected grid cells were, including material and grain orientation.
+pub fn detach(w: &mut VoxelWorld, e: &mut EditorState, dynamic: bool) -> Result<(), &'static str> {
+    let t = &mut e.tree;
+    if t.nodes[t.focus].part.is_some() {
+        return Err("Already a free entity");
+    }
+    let selected = !t.picked.is_empty();
+    if !selected && t.nodes[t.focus].group {
+        return Err("Select grid voxels or a grid item first");
+    }
+    let cells: Vec<_> = if selected {
+        t.picked.iter().copied().collect()
+    } else {
+        w.blocks
+            .keys()
+            .filter(|&&p| t.owner(p) == t.focus)
+            .copied()
+            .collect()
+    };
+    if cells.is_empty() || cells.len() == w.blocks.len() {
+        return Err("Leave at least one voxel on the grid");
+    }
+    if cells
+        .iter()
+        .any(|p| w.blocks.get(p).is_none_or(water::liquid))
+    {
+        return Err("Select solid voxels only. Water belongs to the simulation grid");
+    }
+    let mut bounds = Bounds::default();
+    for &p in &cells {
+        bounds.add(p)
+    }
+    let center = bounds.center().round().as_ivec3();
+    let part = rig::Part {
+        pose: Transform::from_translation(center.as_vec3()),
+        voxels: cells.iter().map(|&p| (p - center, w.blocks[&p])).collect(),
+        dynamic,
+        ..default()
+    };
+    let changes = cells
+        .into_iter()
+        .map(|pos| Change {
+            pos,
+            before: Some((w.blocks[&pos], t.owner(pos))),
+            after: None,
+        })
+        .collect();
+    let name = if selected {
+        "Free voxels".to_owned()
+    } else {
+        t.nodes[t.focus].name.clone()
+    };
+    let collide = t.nodes[t.focus].collide;
+    commit(w, e, changes);
+    let t = &mut e.tree;
+    t.attach(&name, part, false);
+    let id = t.focus;
+    t.nodes[id].collide = collide;
+    e.undo.last_mut().unwrap().detached = Some((id, None));
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn detached_voxels_preserve_pose_and_undo_without_duplicates() {
+        let (mut w, mut t) = scene();
+        let original = w.blocks.clone();
+        let pos = IVec3::new(1, 1, 1);
+        let owner = t.owner(pos);
+        t.select(owner);
+        t.picked.extend([pos, pos + IVec3::X]);
+        let mut e = EditorState {
+            tree: t,
+            ..default()
+        };
+        detach(&mut w, &mut e, true).unwrap();
+        let id = e.tree.focus;
+        let part = e.tree.nodes[id].part.as_ref().unwrap();
+        assert!(part.dynamic);
+        assert_eq!(part.voxels.len(), 2);
+        for (local, b) in &part.voxels {
+            let cell = part.pose.transform_point(local.as_vec3()).as_ivec3();
+            assert_eq!(original[&cell], *b);
+            assert!(!w.blocks.contains_key(&cell));
+        }
+        undo(&mut w, &mut e);
+        assert_eq!(w.blocks, original);
+        assert_eq!(e.tree.owner(pos), owner);
+        assert!(e.tree.nodes[id].part.is_none());
+        redo(&mut w, &mut e);
+        assert_eq!(w.blocks.len(), original.len() - 2);
+        assert!(e.tree.nodes[id].part.as_ref().unwrap().dynamic);
+    }
+
+    #[test]
+    fn free_edits_replay_on_the_object_even_when_focus_changes() {
+        let (mut w, mut tree) = scene();
+        let before = w.blocks.clone();
+        tree.attach(
+            "Free",
+            rig::Part {
+                voxels: vec![(IVec3::ZERO, BlockKind::Iron.into())],
+                ..default()
+            },
+            false,
+        );
+        let id = tree.focus;
+        let mut e = EditorState { tree, ..default() };
+        let mut local = e.tree.free_grid().unwrap();
+        apply_click(
+            &mut local,
+            &mut e,
+            Hit {
+                cell: IVec3::ZERO,
+                normal: IVec3::X,
+            },
+            false,
+            false,
+            false,
+        );
+        assert_eq!(e.tree.free_grid().unwrap().blocks.len(), 2);
+        e.tree.select(0);
+        undo(&mut w, &mut e);
+        assert_eq!(e.tree.nodes[id].part.as_ref().unwrap().voxels.len(), 1);
+        redo(&mut w, &mut e);
+        assert_eq!(e.tree.nodes[id].part.as_ref().unwrap().voxels.len(), 2);
+        assert_eq!(before, w.blocks);
+    }
+
     fn scene() -> (VoxelWorld, Tree) {
         let mut w = VoxelWorld::single(IVec3::ZERO, BlockKind::Stone.into());
         let mut t = Tree::new("Island", "Ground");
@@ -264,5 +447,16 @@ mod tests {
         assert_eq!(e.tree.owner(IVec3::ZERO), 1);
         redo(&mut w, &mut e);
         assert_eq!(w.blocks.len(), old.len() + asset.cells.len() - 1);
+    }
+}
+
+impl From<aether_voxels::harbor::Layout> for Tree {
+    fn from(layout: aether_voxels::harbor::Layout) -> Self {
+        let mut tree = Tree::default();
+        for (parent, name, group) in layout.nodes {
+            tree.add(parent, &name, group);
+        }
+        tree.owners = layout.owners;
+        tree
     }
 }

@@ -20,7 +20,10 @@ impl Grid {
             .filter(|p| self.cells.contains_key(p))
             .collect();
         if !self.cells.contains_key(&self.source) {
-            self.source = seeds[0];
+            self.source = seeds
+                .first()
+                .copied()
+                .unwrap_or_else(|| *self.cells.keys().next().unwrap());
         }
         let mut parts = Vec::new();
         if seeds.len() < 2 {
@@ -68,6 +71,47 @@ impl Grid {
         parts
     }
 }
+pub const SPAWN: Vec3 = Vec3::new(65., 12.13, 0.);
+#[derive(Component)]
+pub struct Cloudrunner;
+#[derive(Component)]
+pub struct Island;
+
+pub fn harbor(commands: &mut Commands) {
+    use aether_voxels::harbor;
+    let island = harbor::island().0;
+    commands.spawn((
+        Grid {
+            cells: island.blocks,
+            source: IVec3::ZERO,
+        },
+        Island,
+    ));
+    let ship = harbor::cloudrunner().0;
+    let pose = harbor::transform().compute_affine().inverse();
+    let pose = Transform::from_matrix(Mat4::from(pose));
+    let source = *ship
+        .blocks
+        .keys()
+        .min_by_key(|p| p.length_squared())
+        .unwrap();
+    commands.spawn((
+        Grid {
+            cells: ship.blocks,
+            source,
+        },
+        pose,
+        Cloudrunner,
+    ));
+    commands.spawn((
+        Grid {
+            cells: harbor::anvil().into_iter().collect(),
+            source: IVec3::ZERO,
+        },
+        pose * Transform::from_xyz(-11., 10., 4.),
+    ));
+}
+#[cfg(test)]
 pub fn meadow() -> Grid {
     let mut cells = Cells::new();
     for x in -27i32..=27 {

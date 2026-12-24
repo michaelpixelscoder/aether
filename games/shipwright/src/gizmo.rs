@@ -24,18 +24,20 @@ impl Drag {
         let undo = &mut body.editor.undo;
         if undo.len() == self.history + 2 {
             let mut merged = HashMap::new();
-            for change in undo.drain(self.history..).flatten() {
+            for change in undo.drain(self.history..).flat_map(|edit| edit.changes) {
                 merged
                     .entry(change.pos)
                     .and_modify(|c: &mut Change| c.after = change.after)
                     .or_insert(change);
             }
-            undo.push(
-                merged
+            undo.push(Edit {
+                local: None,
+                detached: None,
+                changes: merged
                     .into_values()
                     .filter(|c| c.before != c.after)
                     .collect(),
-            );
+            });
         }
         true
     }

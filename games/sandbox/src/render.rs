@@ -1,14 +1,18 @@
 use super::*;
 use aether_voxels::detail::Detail;
+use aether_voxels::water;
 use aether_voxels::{surface::*, wind::Bend};
 #[derive(Component)]
 pub struct Target;
 #[derive(Component)]
 pub struct Line;
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub struct Layer;
 #[derive(Resource)]
 pub struct Palette {
+    water: water::Maps,
+    details: std::collections::HashMap<BlockKind, Handle<StandardMaterial>>,
+    sail: Handle<StandardMaterial>,
     atlas: Handle<StandardMaterial>,
     wood: Handle<StandardMaterial>,
     end: Handle<StandardMaterial>,
@@ -59,7 +63,48 @@ pub fn setup(
         base_color_texture: Some(assets.load(path)),
         ..default()
     };
+    let water = water::Maps::new(images);
+    let sail = m.add(StandardMaterial {
+        base_color_texture: Some(water.cloth.clone()),
+        cull_mode: None,
+        ..default()
+    });
+    let mut details = std::collections::HashMap::new();
+    for (kind, detail) in [
+        (Plaster, Detail::Plaster),
+        (Lantern, Detail::Lantern),
+        (Rope, Detail::Rope),
+        (Flower, Detail::Flower),
+    ] {
+        let map = images.add(detail.image());
+        details.insert(
+            kind,
+            m.add(StandardMaterial {
+                base_color_texture: Some(map.clone()),
+                base_color: kind.color(),
+                emissive_texture: (kind == Lantern).then_some(map),
+                emissive: if kind == Lantern {
+                    LinearRgba::rgb(1.3, 0.36, 0.035)
+                } else {
+                    LinearRgba::BLACK
+                },
+                cull_mode: None,
+                ..default()
+            }),
+        );
+    }
+    details.insert(
+        Canvas,
+        m.add(StandardMaterial {
+            base_color_texture: Some(water.cloth.clone()),
+            base_color: Canvas.color(),
+            ..default()
+        }),
+    );
     cmd.insert_resource(Palette {
+        water,
+        details,
+        sail,
         atlas: m.add(terrain::atlas(assets)),
         wood: m.add(texture(
             "voxel_materials/wooden_plank/textures/walnut/base_color.png",
@@ -95,19 +140,50 @@ pub fn setup(
         }),
     });
 }
+#[derive(Component, Default)]
+pub struct FlowState(water::Water);
 pub fn rebuild(
     mut cmd: Commands,
-    grids: Query<(Entity, &Grid), Changed<Grid>>,
+    mut grids: Query<
+        (
+            Entity,
+            &Grid,
+            Has<grid::Cloudrunner>,
+            Option<&mut FlowState>,
+        ),
+        Changed<Grid>,
+    >,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    time: Res<Time>,
     old: Query<(Entity, &ChildOf), With<Layer>>,
     palette: Res<Palette>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let p = &*palette;
-    for (id, g) in &grids {
+    for (id, g, ship, state) in &mut grids {
         for (child, parent) in &old {
             if parent.parent() == id {
                 cmd.entity(child).despawn();
             }
+        }
+        if g.cells.values().any(water::liquid) {
+            let mut initial = FlowState::default();
+            let mut state = state;
+            let flow = &mut state.as_deref_mut().unwrap_or(&mut initial).0;
+            flow.solve(&g.cells, |_| 1, |_| true, time.elapsed_secs());
+            water::Sheet::from_grid(&g.cells, flow).spawn(
+                &mut cmd,
+                id,
+                &mut meshes,
+                &mut materials,
+                &p.water,
+                Layer,
+            );
+            if state.is_none() {
+                cmd.entity(id).insert(initial);
+            }
+        } else if state.is_some() {
+            cmd.entity(id).remove::<FlowState>();
         }
         let mut add = |batch: SurfaceBatch, mat: &Handle<StandardMaterial>, wind: Option<Bend>| {
             if batch.positions.is_empty() {
@@ -128,6 +204,11 @@ pub fn rebuild(
                 e.insert(w);
             }
         };
+        if ship {
+            let (sail, ropes) = rigging();
+            add(sail, &p.sail, None);
+            add(ropes, &p.details[&Rope], None);
+        }
         let data = terrain::surfaces(&g.cells, false);
         add(data.faces, &p.atlas, None);
         let bend = Bend::canopy(&data.foliage, 0.095);
@@ -143,13 +224,14 @@ pub fn rebuild(
         }
         for part in aether_voxels::greedy_mesh_filtered(
             &g.cells,
-            |_| true,
-            |m| matches!(m.kind, Glass | Crystal | Brass),
+            |b| !water::liquid(&b),
+            |m| matches!(m.kind, Glass | Crystal | Brass) || p.details.contains_key(&m.kind),
         ) {
             let mat = match part.material.kind {
                 Glass => &p.glass,
                 Crystal => &p.crystal,
-                _ => &p.brass,
+                Brass => &p.brass,
+                k => &p.details[&k],
             };
             add(SurfaceBatch::clamped(part), mat, None);
         }
@@ -262,5 +344,83 @@ fn every_inventory_item_has_a_textured_mesh_after_merging() {
             textured |= uvs.windows(2).any(|p| p[0] != p[1]);
         }
         assert!(textured, "Missing texture for {kind:?}");
+    }
+}
+
+// Sample the same rest shape and embroidered pattern as the editor rig.
+fn rigging() -> (SurfaceBatch, SurfaceBatch) {
+    use aether_voxels::harbor;
+    let mut sail = SurfaceBatch::default();
+    for h in -11..=11 {
+        for z in -17..=17 {
+            let (x, [r, g, b]) = harbor::sail_tile(h, z);
+            let edge = |dy: i32| (x + harbor::sail_tile((h + dy).clamp(-11, 11), z).0) * 0.5;
+            sail.quad(
+                Vec3::new(-6. + edge(-1), 26.5 + h as f32, z as f32 - 0.5),
+                Vec3::Z,
+                Vec3::new(edge(1) - edge(-1), 1., 0.),
+                [0., 0., 1., 1.],
+                Color::srgb_u8(r, g, b).to_linear().to_f32_array(),
+            );
+        }
+    }
+    let mut ropes = SurfaceBatch::default();
+    harbor::rigging(|_, a, b, sag| line(&mut ropes, a, b, sag));
+    (sail, ropes)
+}
+fn line(ropes: &mut SurfaceBatch, a: Vec3, b: Vec3, sag: f32) {
+    let point = |u: f32| a.lerp(b, u) - Vec3::Y * (4. * u * (1. - u) * sag);
+    for i in 0..24 {
+        let start = point(i as f32 / 24.);
+        let delta = point((i + 1) as f32 / 24.) - start;
+        let (u, v) = delta.normalize().any_orthonormal_pair();
+        for side in [u, v] {
+            ropes.quad(
+                start - side * 0.1,
+                side * 0.2,
+                delta,
+                [0., 0., 1., 1.],
+                [1.; 4],
+            );
+        }
+    }
+}
+
+#[derive(Component)]
+pub struct Mooring;
+pub fn moorings(
+    mut cmd: Commands,
+    ships: Query<(Ref<Grid>, Ref<Transform>), With<grid::Cloudrunner>>,
+    islands: Query<(Entity, Ref<Transform>), With<grid::Island>>,
+    old: Query<Entity, With<Mooring>>,
+    palette: Res<Palette>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let Ok((id, island)) = islands.single() else {
+        return;
+    };
+    let Ok((ship, pose)) = ships.single() else {
+        for entity in &old {
+            cmd.entity(entity).despawn();
+        }
+        return;
+    };
+    if !ship.is_changed() && !pose.is_changed() && !island.is_changed() {
+        return;
+    }
+    for entity in &old {
+        cmd.entity(entity).despawn();
+    }
+    let mut batch = SurfaceBatch::default();
+    for (a, b) in aether_voxels::harbor::moorings(&ship.cells, &pose, &island) {
+        line(&mut batch, a, b, 1.5);
+    }
+    if !batch.positions.is_empty() {
+        cmd.spawn((
+            ChildOf(id),
+            Mooring,
+            Mesh3d(meshes.add(batch.into_mesh())),
+            MeshMaterial3d(palette.details[&Rope].clone()),
+        ));
     }
 }

@@ -110,7 +110,7 @@ pub(super) fn build(body: &Body, maps: &Maps) -> Vec<(SurfaceBatch, StandardMate
         let mut mat = StandardMaterial {
             base_color: kind.color(),
             base_color_texture: Some(match kind {
-                Canvas => maps.cloth.clone(),
+                Canvas => maps.water.cloth.clone(),
                 Brass => maps.get(Detail::Brass),
                 Crystal => maps.get(Detail::Crystal),
                 Lantern => maps.get(Detail::Lantern),
@@ -149,7 +149,7 @@ pub(super) fn build(body: &Body, maps: &Maps) -> Vec<(SurfaceBatch, StandardMate
         out.push((
             glow,
             StandardMaterial {
-                base_color_texture: Some(maps.halo.clone()),
+                base_color_texture: Some(maps.water.halo.clone()),
                 alpha_mode: AlphaMode::Add,
                 unlit: true,
                 ..default()
@@ -278,9 +278,8 @@ fn facets(batch: &mut SurfaceBatch, body: &Body, key: IVec3, u: IVec3, v: IVec3)
 
 #[derive(Resource)]
 pub(super) struct Maps {
-    pub(super) cloth: Handle<Image>,
+    pub(super) water: aether_voxels::water::Maps,
     details: HashMap<Detail, Handle<Image>>,
-    halo: Handle<Image>,
 }
 
 impl Maps {
@@ -288,40 +287,8 @@ impl Maps {
         self.details[&detail].clone()
     }
     pub fn new(images: &mut Assets<Image>) -> Self {
-        use bevy::asset::RenderAssetUsages;
-        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-        let make = |pixel: fn(u32, u32) -> [u8; 4]| {
-            let pixels = (0..64 * 64).flat_map(|i| pixel(i % 64, i / 64)).collect();
-            Image::new(
-                Extent3d {
-                    width: 64,
-                    height: 64,
-                    depth_or_array_layers: 1,
-                },
-                TextureDimension::D2,
-                pixels,
-                TextureFormat::Rgba8UnormSrgb,
-                RenderAssetUsages::default(),
-            )
-        };
-        let cloth = make(|x, y| {
-            let warp = if (x / 4 + y / 4) % 2 == 0 { x } else { y };
-            let thread = [175, 212, 246, 218][(warp % 4) as usize];
-            let value = if x < 3 || y < 2 {
-                110
-            } else if x == 5 && y % 10 < 6 {
-                255
-            } else {
-                thread
-            };
-            [value, value, value, 255]
-        });
-        let halo = make(|x, y| {
-            let r = (Vec2::new(x as f32, y as f32) - Vec2::splat(31.5)).length() / 32.;
-            [255, 255, 255, (255. * (1. - r).max(0.).powi(3)) as u8]
-        });
         Self {
-            cloth: images.add(cloth),
+            water: aether_voxels::water::Maps::new(images),
             details: [
                 Detail::Brass,
                 Detail::Crystal,
@@ -336,7 +303,6 @@ impl Maps {
             .into_iter()
             .map(|d| (d, images.add(d.image())))
             .collect(),
-            halo: images.add(halo),
         }
     }
 }

@@ -61,6 +61,7 @@ impl Plugin for RunnerPlugin {
                     explorer::animate,
                     explorer::simulate_cape,
                     islands::sway,
+                    aether_voxels::water::animate,
                     pendulum::swing,
                     islands::collect,
                 )
@@ -118,6 +119,7 @@ struct RopeAnchor {
 struct RopeVisual;
 
 fn setup(
+    mut images: ResMut<Assets<Image>>,
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -201,7 +203,13 @@ fn setup(
         Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.9, -0.45, 0.0)),
     ));
 
-    islands::spawn(&mut commands, &mut meshes, &mut materials, &asset_server);
+    islands::spawn(
+        &mut images,
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &asset_server,
+    );
     pendulum::spawn(&mut commands, &mut meshes, &mut materials, &asset_server);
 }
 
