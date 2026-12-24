@@ -1,6 +1,6 @@
 use super::*;
 use bevy::input::mouse::MouseMotion;
-#[derive(Component, Default)]
+#[derive(Component, Default, Clone)]
 pub struct Motion {
     velocity: Vec3,
     flying: bool,
@@ -187,7 +187,7 @@ pub fn drive(
         }
     }
     if tr.translation.y < -42. {
-        tr.translation = grid::SPAWN;
+        tr.translation = b.spawn;
         *m = Motion {
             eye: STAND,
             flying: true,

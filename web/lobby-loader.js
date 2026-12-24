@@ -117,6 +117,8 @@ async function selectGame(id, updateUrl) {
   if (game.id === "sandbox") {
     document.body.classList.add("sandbox-mode");
     canvas.addEventListener("contextmenu", event => event.preventDefault());
+  }
+  if (game.id === "sandbox" || game.id === "shipwright") {
     // Chromium can report the lock transition as a jump back to the origin.
     const ignoreWarp = event => {
       if (document.pointerLockElement === canvas &&

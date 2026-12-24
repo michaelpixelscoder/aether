@@ -2,14 +2,14 @@
 //! moved or duplicated when the user changes selection.
 use super::*;
 
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub(super) struct Body {
     pub world: VoxelWorld,
     pub editor: EditorState,
     pub palette: &'static [BlockKind],
 }
 
-#[derive(Resource)]
+#[derive(Resource, Clone)]
 pub(super) struct Selection {
     pub ship: Entity,
     pub island: Entity,
@@ -120,7 +120,7 @@ pub(super) fn pick<'a>(
 }
 
 // Harbor object mode has an overview independent of each body's editing view.
-#[derive(Resource, Default)]
+#[derive(Resource, Default, Clone)]
 pub(super) struct EditViews {
     overview: Option<(Entity, OrbitCamera)>,
     views: HashMap<Entity, OrbitCamera>,

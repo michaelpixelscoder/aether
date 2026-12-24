@@ -29,6 +29,7 @@ impl Bounds {
         (self.max + self.min).as_vec3() * 0.5
     }
 }
+#[derive(Clone)]
 pub struct Node {
     pub collide: bool,
     pub part: Option<Box<rig::Part>>,
@@ -38,14 +39,17 @@ pub struct Node {
     pub open: bool,
     pub bounds: Bounds,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Tree {
     pub nodes: Vec<Node>,
     // The terrain or hull is the implicit owner of all untagged cells.
     pub owners: HashMap<IVec3, usize>,
     pub focus: usize,
+    pub deselected: bool,
     pub picked: HashSet<IVec3>,
     pub anchor: Option<IVec3>,
+    pub hull_mass: Option<rig::rigid::Mass>,
+    pub mass_revision: Option<u64>,
     revision: Option<u64>,
 }
 impl Tree {
@@ -97,6 +101,7 @@ impl Tree {
         }
     }
     pub fn select(&mut self, i: usize) {
+        self.deselected = false;
         self.focus = i;
         self.clear();
         let mut cur = i;
@@ -104,6 +109,10 @@ impl Tree {
             self.nodes[parent].open = true;
             cur = parent;
         }
+    }
+    pub fn deselect(&mut self) {
+        self.select(0);
+        self.deselected = true;
     }
     pub fn clear(&mut self) {
         self.picked.clear();
@@ -147,6 +156,9 @@ impl Tree {
         }
     }
     pub fn bounds(&self) -> Bounds {
+        if self.deselected {
+            return Bounds::default();
+        }
         if self.nodes[self.focus].part.is_some() {
             return self.free_bounds();
         }
@@ -159,7 +171,7 @@ impl Tree {
         }
         b
     }
-    pub fn pick(&mut self, w: &VoxelWorld, p: IVec3, shift: bool, volume: bool, toggle: bool) {
+    pub fn pick(&mut self, w: &VoxelWorld, p: IVec3, shift: bool, toggle: bool) {
         if !self.contains(p) {
             return;
         }
@@ -167,32 +179,18 @@ impl Tree {
             self.picked.clear();
         }
         if shift && let Some(a) = self.anchor {
-            if volume {
-                let (lo, hi) = (a.min(p), a.max(p));
-                for &q in w.blocks.keys() {
-                    if q.cmpge(lo).all() && q.cmple(hi).all() && self.contains(q) {
-                        self.picked.insert(q);
-                    }
-                }
-            } else {
-                let steps = (p - a).abs().max_element().max(1);
-                for i in 0..=steps {
-                    let q = a
-                        .as_vec3()
-                        .lerp(p.as_vec3(), i as f32 / steps as f32)
-                        .round()
-                        .as_ivec3();
-                    if w.blocks.contains_key(&q) && self.contains(q) {
-                        self.picked.insert(q);
-                    }
+            let (lo, hi) = (a.min(p), a.max(p));
+            for &q in w.blocks.keys() {
+                if q.cmpge(lo).all() && q.cmple(hi).all() && self.contains(q) {
+                    self.picked.insert(q);
                 }
             }
         } else {
-            self.anchor = Some(p);
             if !self.picked.insert(p) {
                 self.picked.remove(&p);
             }
         }
+        self.anchor = Some(p);
     }
 }
 #[derive(Clone)]
@@ -246,6 +244,7 @@ pub fn commit(w: &mut VoxelWorld, e: &mut EditorState, changes: Vec<Change>) {
         w.revision += 1;
     }
     e.undo.push(Edit {
+        released: vec![],
         changes,
         local,
         detached: None,
@@ -412,14 +411,16 @@ mod tests {
         let (w, mut t) = scene();
         assert_eq!(t.bounds().count, 9);
         assert_eq!(t.nodes[0].bounds.count, 10);
-        t.pick(&w, IVec3::Y, false, false, false);
-        t.pick(&w, IVec3::new(2, 1, 2), true, false, false);
-        assert_eq!(t.picked.len(), 3);
-        t.pick(&w, IVec3::new(2, 1, 2), true, true, false);
+        t.pick(&w, IVec3::Y, false, false);
+        t.pick(&w, IVec3::new(1, 1, 1), true, false);
+        assert_eq!(t.picked.len(), 4);
+        t.pick(&w, IVec3::new(2, 1, 2), true, true);
+        assert_eq!(t.picked.len(), 7);
+        t.pick(&w, IVec3::Y, true, false);
         assert_eq!(t.picked.len(), 9);
-        t.pick(&w, IVec3::ZERO, false, false, false);
+        t.pick(&w, IVec3::ZERO, false, false);
         assert_eq!(t.picked.len(), 9);
-        t.pick(&w, IVec3::Y, false, false, true);
+        t.pick(&w, IVec3::Y, false, true);
         assert_eq!(t.picked.len(), 8);
     }
     #[test]

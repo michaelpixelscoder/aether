@@ -14,8 +14,57 @@ pub struct Drag {
     applied: f32,
     history: usize,
     pivot: Vec3,
+    ring: Option<Ring>,
+    angle: f32,
+    previous_angle: f32,
+}
+// Project a unit circle in each axis plane into the viewport. Keep the
+// original basis throughout a drag, even when the selected root rotates.
+#[derive(Clone, Copy)]
+struct Ring {
+    center: egui::Pos2,
+    u: egui::Vec2,
+    v: egui::Vec2,
+}
+const RADIUS: f32 = 78.;
+impl Ring {
+    fn point(self, a: f32) -> egui::Pos2 {
+        self.center + self.u * a.cos() + self.v * a.sin()
+    }
+    fn angle(self, p: egui::Pos2) -> Option<f32> {
+        let d = p - self.center;
+        let cross = |a: egui::Vec2, b: egui::Vec2| a.x * b.y - a.y * b.x;
+        let det = cross(self.u, self.v);
+        if det.abs() < RADIUS * RADIUS * 0.12 {
+            return None;
+        }
+        Some((cross(self.u, d) / det).atan2(cross(d, self.v) / det))
+    }
+    fn nearest(self, p: egui::Pos2) -> (f32, f32) {
+        (0..128)
+            .map(|i| {
+                let a = i as f32 * std::f32::consts::TAU / 128.;
+                (p.distance(self.point(a)), a)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap()
+    }
 }
 impl Drag {
+    fn degrees(&mut self, p: egui::Pos2) -> f32 {
+        let ring = self.ring.unwrap();
+        if let Some(angle) = ring.angle(p) {
+            if p.distance(ring.center) > 5. {
+                let delta = angle - self.previous_angle;
+                self.angle += delta.sin().atan2(delta.cos()).to_degrees();
+                self.previous_angle = angle;
+            }
+            self.angle
+        } else {
+            ((p - self.start).dot(self.dir) / RADIUS).to_degrees()
+        }
+    }
+
     fn apply_grid(&mut self, body: &mut Body, steps: i32, rotate: bool) -> bool {
         if !move_voxels(body, self.axis, steps, rotate) {
             return false;
@@ -31,6 +80,7 @@ impl Drag {
                     .or_insert(change);
             }
             undo.push(Edit {
+                released: vec![],
                 local: None,
                 detached: None,
                 changes: merged
@@ -126,7 +176,12 @@ pub fn show(
     pose: &mut Transform,
 ) -> Option<bool> {
     let t = &body.editor.tree;
-    let center = t.bounds().center();
+    let free = t.nodes[t.focus].part.is_some() || t.focus == 0 && t.picked.is_empty();
+    let center = if free {
+        t.local_pose(t.focus).transform_point(t.pivot())
+    } else {
+        t.bounds().center()
+    };
     let frame = *pose;
     let project = |v| {
         camera
@@ -151,8 +206,36 @@ pub fn show(
             i.pointer.primary_released(),
         )
     });
-    let free = t.nodes[t.focus].part.is_some() || t.focus == 0 && t.picked.is_empty();
     let mut result = None;
+    let basis = Vec3::AXES.map(|axis| {
+        let v = cam.rotation().inverse() * (frame.rotation * axis);
+        egui::vec2(v.x, -v.y) * RADIUS
+    });
+    let rings: [Ring; 3] = std::array::from_fn(|i| Ring {
+        center: c,
+        u: basis[(i + 1) % 3],
+        v: basis[(i + 2) % 3],
+    });
+    let hot = if g.rotate {
+        painter.circle_stroke(
+            c,
+            RADIUS + 7.,
+            egui::Stroke::new(1.2_f32, egui::Color32::from_white_alpha(150)),
+        );
+        origin.or(cursor).and_then(|p| {
+            rings
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let (dist, a) = r.nearest(p);
+                    (i, dist, a)
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .filter(|h| h.1 < 9.)
+        })
+    } else {
+        None
+    };
     for (i, col) in [
         egui::Color32::LIGHT_RED,
         egui::Color32::LIGHT_GREEN,
@@ -170,21 +253,57 @@ pub fn show(
             (end - c).normalized()
         };
         let tip = c + dir * (75. + i as f32 * 9.);
-        painter.line_segment([c, tip], egui::Stroke::new(3_f32, col));
-        painter.circle_filled(tip, 11., col);
-        painter.text(
-            tip,
-            egui::Align2::CENTER_CENTER,
-            ["X", "Y", "Z"][i],
-            egui::FontId::proportional(14.),
-            egui::Color32::BLACK,
-        );
+        if g.rotate {
+            let active = g.drag.as_ref().map(|d| d.axis).or(hot.map(|h| h.0)) == Some(i);
+            let ring = rings[i];
+            let points: Vec<_> = (0..=96)
+                .map(|j| ring.point(j as f32 * std::f32::consts::TAU / 96.))
+                .collect();
+            painter.add(egui::Shape::line(
+                points.clone(),
+                egui::Stroke::new(5_f32, egui::Color32::from_black_alpha(130)),
+            ));
+            painter.add(egui::Shape::line(
+                points,
+                egui::Stroke::new(
+                    if active { 3.5_f32 } else { 2.3_f32 },
+                    if active { egui::Color32::GOLD } else { col },
+                ),
+            ));
+        } else {
+            painter.line_segment([c, tip], egui::Stroke::new(3_f32, col));
+            painter.circle_filled(tip, 11., col);
+            painter.text(
+                tip,
+                egui::Align2::CENTER_CENTER,
+                ["X", "Y", "Z"][i],
+                egui::FontId::proportional(14.),
+                egui::Color32::BLACK,
+            );
+        }
         if let Some(p) = cursor {
             if let Some(p) = origin
-                && p.distance(tip) < 17.
+                && (if g.rotate {
+                    hot.is_some_and(|h| h.0 == i)
+                } else {
+                    p.distance(tip) < 17.
+                })
                 && rect.contains(p)
             {
+                let ring = rings[i];
+                let dir = if let Some((_, _, a)) = hot {
+                    if ring.angle(p).is_some() {
+                        dir
+                    } else {
+                        (ring.v * a.cos() - ring.u * a.sin()).normalized()
+                    }
+                } else {
+                    dir
+                };
                 g.drag = Some(Drag {
+                    angle: 0.,
+                    previous_angle: ring.angle(p).unwrap_or_default(),
+                    ring: g.rotate.then_some(ring),
                     axis: i,
                     start: p,
                     dir,
@@ -197,16 +316,11 @@ pub fn show(
             if let Some(drag) = &mut g.drag
                 && drag.axis == i
             {
-                let delta = p - drag.start;
-                let pixels = if g.rotate {
-                    delta.x - delta.y
-                } else {
-                    delta.dot(drag.dir)
-                };
                 let raw = if g.rotate {
-                    pixels * 1.25
+                    painter.line_segment([c, p], egui::Stroke::new(1.5_f32, egui::Color32::GOLD));
+                    drag.degrees(p)
                 } else {
-                    pixels / drag.pixels_per_unit
+                    (p - drag.start).dot(drag.dir) / drag.pixels_per_unit
                 };
                 let scale = if g.rotate { 90. } else { 1. };
                 let value = if free {
@@ -217,7 +331,11 @@ pub fn show(
                 painter.text(
                     p + egui::vec2(12., -18.),
                     egui::Align2::LEFT_CENTER,
-                    format!("{value:.2}"),
+                    if g.rotate {
+                        format!("{value:.1}°")
+                    } else {
+                        format!("{value:.2}")
+                    },
                     egui::FontId::monospace(15.),
                     col,
                 );
@@ -232,6 +350,7 @@ pub fn show(
                             .map(|i| t.local_pose(i))
                             .unwrap_or_default();
                         let target = if let Some(part) = t.nodes[t.focus].part.as_mut() {
+                            part.freeze();
                             &mut part.pose
                         } else {
                             &mut *pose
@@ -274,7 +393,7 @@ pub fn show(
         rect.center_top() + egui::vec2(0., 14.),
         egui::Align2::CENTER_TOP,
         if g.rotate {
-            "Rotate · drag X / Y / Z · Esc to exit"
+            "Rotate · drag an axis ring · Esc to exit"
         } else {
             "Move · drag X / Y / Z · Esc to exit"
         },
@@ -286,6 +405,20 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn projected_rings_resolve_both_directions_and_edge_on_views() {
+        let mut r = Ring {
+            center: egui::pos2(200., 120.),
+            u: egui::vec2(55., 30.),
+            v: egui::vec2(20., -40.),
+        };
+        for a in [-3., -1., 0., 1.4, 3.] {
+            assert!((r.angle(r.point(a)).unwrap() - a).abs() < 1e-5);
+            assert!(r.nearest(r.point(a)).0 < 2.);
+        }
+        r.v = r.u * 0.1;
+        assert!(r.angle(r.point(0.)).is_none());
+    }
     #[test]
     fn grid_gizmo_preserves_axis_owner_and_rejects_collision() {
         let mut body = Body {

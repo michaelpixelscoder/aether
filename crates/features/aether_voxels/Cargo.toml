@@ -8,3 +8,4 @@ license.workspace = true
 bevy.workspace = true
 voxelize-core.workspace = true
 voxelize-mesher.workspace = true
+egui = { version = "0.33", default-features = false }

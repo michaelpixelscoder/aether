@@ -35,7 +35,7 @@ fn fall_time(level: u8) -> f32 {
     0.32 * ((depth + 1.).sqrt() - depth.sqrt())
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Water {
     pub flows: HashMap<IVec3, Flow>,
     pub arrival: HashMap<IVec3, f32>,

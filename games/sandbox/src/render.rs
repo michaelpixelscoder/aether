@@ -2,10 +2,6 @@ use super::*;
 use aether_voxels::detail::Detail;
 use aether_voxels::water;
 use aether_voxels::{surface::*, wind::Bend};
-#[derive(Component)]
-pub struct Target;
-#[derive(Component)]
-pub struct Line;
 #[derive(Component, Clone)]
 pub struct Layer;
 #[derive(Resource)]
@@ -30,35 +26,7 @@ pub fn setup(
     meshes: &mut Assets<Mesh>,
     m: &mut Assets<StandardMaterial>,
 ) {
-    let highlight = m.add(StandardMaterial {
-        base_color: Color::srgb(1., 0.87, 0.42),
-        unlit: true,
-        ..default()
-    });
-    let cube = meshes.add(Cuboid::default());
-    cmd.spawn((Target, Transform::default(), Visibility::Hidden))
-        .with_children(|c| {
-            for i in 0..3 {
-                for a in [-0.504, 0.504] {
-                    for b in [-0.504, 0.504] {
-                        let mut size = Vec3::splat(0.016);
-                        size[i] = 1.025;
-                        let p = Vec3::AXES[(i + 1) % 3] * a + Vec3::AXES[(i + 2) % 3] * b;
-                        c.spawn((
-                            Mesh3d(cube.clone()),
-                            MeshMaterial3d(highlight.clone()),
-                            Transform::from_translation(p).with_scale(size),
-                        ));
-                    }
-                }
-            }
-        });
-    cmd.spawn((
-        Line,
-        Mesh3d(cube),
-        MeshMaterial3d(m.add(Color::srgb_u8(193, 124, 62))),
-        Visibility::Hidden,
-    ));
+    aether_sandbox::markers(cmd, meshes, m);
     let texture = |path: &'static str| StandardMaterial {
         base_color_texture: Some(assets.load(path)),
         ..default()
@@ -258,25 +226,6 @@ pub fn rebuild(
         add(herbs, &p.herbs, Some(bend));
     }
 }
-pub fn indicators(
-    player: Single<(&Transform, &movement::Motion), With<FirstPersonPlayer>>,
-    mut line: Single<(&mut Transform, &mut Visibility), (With<Line>, Without<FirstPersonPlayer>)>,
-) {
-    let (cam, m) = *player;
-    *line.1 = Visibility::Hidden;
-    if let Some((end, _)) = m.tether {
-        let start = cam.transform_point(Vec3::new(0.26, -0.23, -0.45));
-        let delta = end - start;
-        *line.0 = Transform::from_translation((start + end) * 0.5)
-            .with_rotation(Quat::from_rotation_arc(
-                Vec3::Y,
-                delta.normalize_or(Vec3::Y),
-            ))
-            .with_scale(Vec3::new(0.044, delta.length(), 0.044));
-        *line.1 = Visibility::Visible;
-    }
-}
-
 #[test]
 fn every_inventory_item_has_a_textured_mesh_after_merging() {
     let mut app = App::new();
@@ -422,5 +371,55 @@ pub fn moorings(
             Mesh3d(meshes.add(batch.into_mesh())),
             MeshMaterial3d(palette.details[&Rope].clone()),
         ));
+    }
+}
+
+pub fn immersion(
+    mut commands: Commands,
+    mut state: ResMut<aether_voxels::immersion::Immersion>,
+    camera: Single<(Entity, &Transform), With<FirstPersonPlayer>>,
+    grids: Query<(&Grid, &Transform, &FlowState)>,
+    time: Res<Time>,
+) {
+    let (id, cam) = *camera;
+    let depth = grids
+        .iter()
+        .map(|(grid, pose, flow)| {
+            let eye = pose
+                .compute_affine()
+                .inverse()
+                .transform_point3(cam.translation);
+            water::depth(&grid.cells, &flow.0, eye, time.elapsed_secs())
+        })
+        .fold(0., f32::max);
+    state.update(&mut commands, id, depth);
+}
+
+#[test]
+fn camera_crossing_transformed_waterline_toggles_fog() {
+    let mut app = App::new();
+    app.init_resource::<Time>()
+        .init_resource::<aether_voxels::immersion::Immersion>()
+        .add_systems(Update, immersion);
+    let pose = Transform::from_xyz(5., 2., -3.).with_rotation(Quat::from_rotation_y(0.7));
+    app.world_mut().spawn((
+        Grid {
+            cells: [(IVec3::ZERO, BlockKind::Water.into())].into(),
+            source: IVec3::ZERO,
+        },
+        pose,
+        FlowState::default(),
+    ));
+    let eye = app
+        .world_mut()
+        .spawn((FirstPersonPlayer::default(), Transform::default()))
+        .id();
+    for (height, wet) in [(1., false), (-0.2, true), (1., false)] {
+        app.world_mut()
+            .get_mut::<Transform>(eye)
+            .unwrap()
+            .translation = pose.transform_point(Vec3::Y * height);
+        app.update();
+        assert_eq!(app.world().get::<DistanceFog>(eye).is_some(), wet);
     }
 }

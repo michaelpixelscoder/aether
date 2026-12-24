@@ -5,6 +5,7 @@ mod harbor;
 mod hierarchy;
 mod library;
 mod objects;
+mod play;
 mod rig;
 mod studio;
 mod water;
@@ -56,7 +57,16 @@ pub fn configure(app: &mut App) {
             .after(bevy_egui::EguiPreUpdateSet::ProcessInput)
             .before(bevy_egui::EguiPreUpdateSet::BeginPass),
     )
-    .add_systems(bevy_egui::EguiPrimaryContextPass, studio::ui)
+    .init_resource::<play::Session>()
+    .init_resource::<aether_sandbox::Build>()
+    .add_systems(Startup, play::markers)
+    .add_systems(
+        bevy_egui::EguiPrimaryContextPass,
+        (
+            studio::ui.run_if(play::editing),
+            aether_sandbox::ui::draw.run_if(play::playing),
+        ),
+    )
     .insert_resource(ClearColor(Color::NONE))
     .insert_resource(BlueprintStatus::default())
     .insert_resource(DebugState::default())
@@ -72,13 +82,29 @@ pub fn configure(app: &mut App) {
     .add_systems(
         Update,
         (
-            studio::keys,
-            harbor::switch_scene,
-            objects::mode,
-            studio::actions,
-            orbit_camera,
-            update_hover,
-            edit_voxels,
+            play::transition,
+            (
+                studio::keys,
+                harbor::switch_scene,
+                objects::mode,
+                studio::actions,
+                orbit_camera,
+                update_hover,
+                edit_voxels,
+            )
+                .chain()
+                .run_if(play::editing),
+            (
+                aether_sandbox::controls,
+                play::follow,
+                aether_sandbox::movement::drive,
+                aether_sandbox::edit,
+                aether_sandbox::indicators,
+                play::apply,
+                play::finish,
+            )
+                .chain()
+                .run_if(play::playing),
             water::update,
             water::underwater::update,
             harbor::load,
@@ -190,7 +216,17 @@ fn new_ship_world() -> VoxelWorld {
     cloudrunner::build().0
 }
 
+#[derive(Clone, Copy)]
+struct ReleasedPin {
+    owner: Entity,
+    line: usize,
+    end: usize,
+    pin: rig::Pin,
+}
+
+#[derive(Clone)]
 struct Edit {
+    released: Vec<ReleasedPin>,
     local: Option<usize>,
     changes: Vec<hierarchy::Change>,
     // Keep node indices stable for the hierarchy and mesh cache. The part
@@ -198,6 +234,7 @@ struct Edit {
     detached: Option<(usize, Option<Box<rig::Part>>)>,
 }
 
+#[derive(Clone)]
 struct EditorState {
     tree: hierarchy::Tree,
     material: BlockKind,
@@ -593,10 +630,14 @@ fn replay(world: &mut VoxelWorld, editor: &mut EditorState, forward: bool) {
     hierarchy::apply(world, tree, &edit.changes, forward);
     if let Some((id, saved)) = &mut edit.detached {
         std::mem::swap(saved, &mut tree.nodes[*id].part);
-        if forward {
+        if tree.nodes[*id].part.is_some() {
             tree.select(*id)
         } else {
-            tree.select(0);
+            if edit.changes.is_empty() {
+                tree.deselect();
+            } else {
+                tree.select(0);
+            }
             tree.picked.extend(edit.changes.iter().map(|c| c.pos));
         }
     }
@@ -685,6 +726,7 @@ fn orbit_camera(
 }
 
 fn update_hover(
+    buttons: Res<ButtonInput<MouseButton>>,
     mut studio: ResMut<studio::Studio>,
     scenes: Res<harbor::Scenes>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -703,6 +745,7 @@ fn update_hover(
         return;
     };
     *visibility = Visibility::Hidden;
+    studio.can_deselect = false;
     studio.hover_part = None;
     studio.hover_pin = None;
     selection.hovered = None;
@@ -710,12 +753,27 @@ fn update_hover(
     let Some(cursor) = window.cursor_position() else {
         return;
     };
-    if debug.samples || studio.gizmo.is_some() || !studio.over(window) {
+    if debug.samples || !studio.over(window) {
         return;
     }
     let Ok(ray) = camera.viewport_to_world(cam, cursor) else {
         return;
     };
+    // Edit picking filters out other objects and can look through water.
+    // Only a miss against the entire visible scene is a sky click.
+    if buttons.just_released(MouseButton::Left) {
+        studio.can_deselect = !selection.editing
+            || !bodies.iter().any(|(id, body, pose)| {
+                if !scenes.island && id != selection.ship {
+                    return false;
+                }
+                let inv = pose.rotation.inverse();
+                let origin = inv * (ray.origin - pose.translation);
+                let dir = inv * ray.direction.as_vec3();
+                aether_voxels::trace(origin, dir, &body.world.blocks).is_some()
+                    || body.editor.tree.pick_part(origin, dir, 2000.).is_some()
+            });
+    }
     if selection.editing && studio.placing.is_none() {
         let (id, mut body, pose) = bodies.get_mut(selection.active).unwrap();
         let tree = &body.editor.tree;
@@ -857,6 +915,22 @@ fn edit_voxels(
     poses: Query<&Transform, With<Body>>,
     mut status: ResMut<BlueprintStatus>,
 ) {
+    if buttons.just_released(MouseButton::Left)
+        && studio.can_deselect
+        && selection.hovered.is_none()
+        && studio.placing.is_none()
+        && !studio.gizmo.as_ref().is_some_and(|g| g.drag.is_some())
+        && bodies.get(selection.active).unwrap().editor.drag_distance <= 4.
+    {
+        studio.cancel();
+        let mut body = bodies.get_mut(selection.active).unwrap();
+        body.editor.tree.deselect();
+        if selection.editing {
+            studio.toggle = true;
+        }
+        status.0.clear();
+        return;
+    }
     if studio.gizmo.is_some() {
         return;
     }
@@ -985,7 +1059,6 @@ fn edit_voxels(
                 &local,
                 hit.cell,
                 removing,
-                keys.pressed(KeyCode::Space),
                 keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]),
             );
         } else {
@@ -1009,7 +1082,6 @@ fn edit_voxels(
             world,
             hit.cell,
             removing,
-            keys.pressed(KeyCode::Space),
             keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight),
         );
         return;

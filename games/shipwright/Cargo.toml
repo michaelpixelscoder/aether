@@ -13,6 +13,7 @@ name = "shipwright_game"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+aether_sandbox.workspace = true
 bevy.workspace = true
 aether_app.workspace = true
 aether_voxels.workspace = true

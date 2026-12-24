@@ -122,6 +122,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aether_sandbox"
+version = "0.1.0"
+dependencies = [
+ "aether_first_person",
+ "aether_voxels",
+ "bevy",
+ "bevy_egui",
+ "web-sys",
+]
+
+[[package]]
 name = "aether_voxel_render_tests"
 version = "0.1.0"
 dependencies = [
@@ -135,6 +146,7 @@ name = "aether_voxels"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "egui",
  "voxelize-core",
  "voxelize-mesher",
 ]
@@ -4223,11 +4235,10 @@ name = "sandbox"
 version = "0.1.0"
 dependencies = [
  "aether_app",
- "aether_first_person",
+ "aether_sandbox",
  "aether_voxels",
  "bevy",
  "bevy_egui",
- "web-sys",
 ]
 
 [[package]]
@@ -4312,6 +4323,7 @@ version = "0.1.0"
 dependencies = [
  "aether_app",
  "aether_flexible",
+ "aether_sandbox",
  "aether_voxels",
  "bevy",
  "bevy_egui",

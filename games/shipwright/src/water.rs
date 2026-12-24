@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) use aether_voxels::water::liquid;
 
-#[derive(Resource, Default)]
+#[derive(Resource, Default, Clone)]
 pub(super) struct Water {
     state: aether_voxels::water::Water,
     revision: Option<u64>,
@@ -14,6 +14,15 @@ pub(super) struct Water {
 }
 
 impl Water {
+    pub(super) fn resume(&mut self, revision: u64, delta: f32) {
+        self.revision = Some(revision);
+        for (at, _) in &mut self.pending {
+            *at += delta;
+        }
+        for at in self.state.arrival.values_mut() {
+            *at += delta;
+        }
+    }
     #[cfg(test)]
     pub(super) fn refresh(&mut self, world: &mut VoxelWorld, tree: &mut hierarchy::Tree) {
         self.plan(world, tree, 0.);

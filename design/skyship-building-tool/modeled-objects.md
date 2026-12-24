@@ -12,10 +12,16 @@ The Library stores voxel geometry and material orientation, or a flexible patter
 
 1. Build any solid shape in Edit mode. Select its voxels and choose **Make dynamic** in Details. For an existing free voxel entity, choose **Dynamic**.
 2. Pause simulation while rigging. Choose **+ Add → Rope** or **Connect rope** in Details. Click the two desired voxel faces in either order. The colored dot marks the attachment point.
-3. Start simulation in the Dynamic menu. A static support stays fixed. Two dynamic objects share tension equally. Add more ropes by repeating the face picks.
+3. Start simulation in the Dynamic menu. A static support stays fixed. The same tension accelerates a lighter object more. An off-center pull also spins the load. Add more ropes by repeating the face picks.
 4. Select a rope and use **Pick face** to move either endpoint or **Release** to let that end fall free. Reattaching preserves rope length.
 
-Either end can be on the ship, the island, or any free voxel object on either body. The rope appears under the active body in the hierarchy. Pins stay at their local coordinates as blocks are edited. In the harbor, a taut mooring limits ship translation while simulation runs. Release the existing bow and stern lines if the ship needs to move beyond their reach. Cross-body lines are hidden in the isolated ship workshop. The distance constraint supports slack and swinging. It does not simulate torque or wrapping around obstacles.
+Either end can be on the ship, the island, or any free voxel object on either body. The rope appears under the active body in the hierarchy. Pins stay at their local coordinates as blocks are edited. In the harbor, a taut mooring can move and turn the ship while simulation runs. Release the existing bow and stern lines if the ship needs to move beyond their reach. Cross-body lines are hidden in the isolated ship workshop. Ropes support slack and swinging. They do not wrap around obstacles.
+
+## Rigid transforms
+
+Use **R** or the XYZ degree fields to turn a free voxel object around its center of mass. Details shows relative mass and the local center in blocks. Each voxel contributes a solid cube of material-dependent mass to the inertia tensor. Editing the shape changes the pivot. Entity groups and flexible sheets use their bounds. Grid selections still rotate in quarter turns.
+
+Free bodies carry linear velocity and angular momentum. Corner contacts with the parent grid apply normal and friction impulses. Other free bodies and foreign grids are not collision targets. The ship is supported against gravity and moorings correct its pose directly. This approximates a floating hull without buoyancy or inertial drift.
 
 ## Proposed interactive objects
 

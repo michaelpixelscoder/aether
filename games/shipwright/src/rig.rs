@@ -1,5 +1,6 @@
 //! Independent, parent-relative entities. Flexible geometry stays in its own local frame.
 use super::*;
+pub(super) mod rigid;
 use aether_flexible::*;
 use hierarchy::{Bounds, Tree};
 use serde::{Deserialize, Serialize};
@@ -68,7 +69,7 @@ impl Pattern {
             && self.tiles.len() == self.width * self.height
     }
 }
-#[derive(Resource)]
+#[derive(Resource, Clone)]
 pub struct Simulation {
     pub running: bool,
     pub wind: f32,
@@ -127,6 +128,7 @@ impl Grid<'_> {
 impl Part {
     pub fn freeze(&mut self) {
         self.velocity = Vec3::ZERO;
+        self.momentum = Vec3::ZERO;
         for n in &mut self.graph.nodes {
             n.previous_position = n.position;
         }
@@ -190,24 +192,7 @@ impl Part {
                 }
             }
         } else if !self.voxels.is_empty() {
-            self.velocity += gravity * dt;
-            let delta = self.velocity * dt;
-            let steps = (delta.length() / 0.25).ceil().max(1.) as usize;
-            let mut travel = Vec3::ZERO;
-            for _ in 0..steps {
-                let next = travel + delta / steps as f32;
-                if grid.is_some_and(|grid| {
-                    self.voxels.iter().any(|(v, _)| {
-                        let q = pose.transform_point(v.as_vec3()) + next;
-                        grid.resolve(q, 0.49) != q
-                    })
-                }) {
-                    self.velocity = Vec3::ZERO;
-                    break;
-                }
-                travel = next;
-            }
-            self.pose.translation += frame.rotation.inverse() * travel;
+            self.integrate(frame, gravity, grid, dt);
         }
     }
 }
@@ -220,6 +205,7 @@ pub struct Pin {
     pub point: Vec3,
 }
 
+#[derive(Clone)]
 pub struct Part {
     pub pins: [Option<Pin>; 2],
     pub pose: Transform,
@@ -228,6 +214,7 @@ pub struct Part {
     pub voxels: Vec<(IVec3, Block)>,
     pub dynamic: bool,
     pub velocity: Vec3,
+    pub momentum: Vec3,
 }
 impl Default for Part {
     fn default() -> Self {
@@ -239,6 +226,7 @@ impl Default for Part {
             voxels: vec![],
             dynamic: false,
             velocity: Vec3::ZERO,
+            momentum: Vec3::ZERO,
         }
     }
 }
@@ -395,6 +383,21 @@ fn constrain_loads(rigs: &mut Rigs, paused: bool, ship: Entity) {
         }
     }
     links.sort_by_key(|&(owner, line, _, _)| (owner, line));
+    let mut masses = HashMap::new();
+    if !paused {
+        for (_, _, pins, _) in &links {
+            for pin in pins.iter().flatten() {
+                if let Some(i) = pin.target
+                    && let Some((tree, _)) = rigs.get(&pin.body)
+                    && let Some(part) = tree.nodes.get(i).and_then(|n| n.part.as_ref())
+                    && part.dynamic
+                    && let Some(m) = part.mass()
+                {
+                    masses.insert((pin.body, i), m);
+                }
+            }
+        }
+    }
     // Iterate because several ropes may constrain the same free object.
     for _ in 0..if paused { 0 } else { 6 } {
         for &(_, _, pins, length) in &links {
@@ -409,42 +412,69 @@ fn constrain_loads(rigs: &mut Rigs, paused: bool, ship: Entity) {
             if delta.length_squared() <= length * length {
                 continue;
             }
-            let ids = [a, b].map(|pin| {
+            let n = delta.normalize_or_zero();
+            let stretch = delta.length() - length;
+            let mut k = 0.;
+            let mut separating = 0.;
+            let responses = [(a, start, 1.), (b, end, -1.)].map(|(pin, point, sign)| {
                 let i = pin.target?;
-                rigs[&pin.body].0.nodes[i]
-                    .part
-                    .as_ref()?
-                    .dynamic
-                    .then_some((pin.body, i))
+                let m = *masses.get(&(pin.body, i))?;
+                let (tree, tr) = &rigs[&pin.body];
+                let pose = tree.local_pose(i);
+                let part = tree.nodes[i].part.as_ref()?;
+                let r = tr.rotation.inverse()
+                    * (point - tr.transform_point(pose.transform_point(m.center)));
+                let axis = tr.rotation.inverse() * n * sign;
+                let (inv, turn) = m.response(pose.rotation, r, axis);
+                k += inv;
+                separating -=
+                    axis.dot(part.velocity + m.spin(pose.rotation, part.momentum).cross(r));
+                Some((pin.body, i, m, axis, r, turn))
             });
-            let count = ids.iter().flatten().count();
-            if count == 0 {
-                // A moored hull can translate. The island remains the world reference.
-                // A free dynamic load takes the correction instead of moving its ship.
+            if k == 0. {
+                // Floating hull is supported against gravity, but a taut line
+                // can move and turn it around its mass center.
                 if a.body != b.body && (a.body == ship || b.body == ship) {
-                    let sign = if a.body == ship { 1. } else { -1. };
-                    rigs.get_mut(&ship).unwrap().1.translation +=
-                        delta.normalize_or_zero() * (sign * (delta.length() - length));
+                    let (tree, tr) = rigs.get_mut(&ship).unwrap();
+                    let (p, axis) = if a.body == ship {
+                        (start, n)
+                    } else {
+                        (end, -n)
+                    };
+                    if let Some(m) = tree.hull_mass {
+                        let (inv, turn) =
+                            m.response(tr.rotation, p - tr.transform_point(m.center), axis);
+                        let j = stretch / inv;
+                        // The linearized angular response is only accurate for small
+                        // turns. Project the rotated attachment back onto the
+                        // reach sphere, including after a large editor drag.
+                        let local = tr.rotation.inverse() * (p - tr.translation);
+                        let fixed = if a.body == ship { end } else { start };
+                        m.shift(tr, Vec3::ZERO, turn * j);
+                        let offset = tr.transform_point(local) - fixed;
+                        tr.translation += offset.normalize_or_zero() * length - offset;
+                    } else {
+                        tr.translation += axis * stretch;
+                    }
                 }
                 continue;
             }
-            let [va, vb] = ids.map(|id| {
-                id.map_or(Vec3::ZERO, |(body, i)| {
-                    let (tree, tr) = &rigs[&body];
-                    tr.rotation * tree.nodes[i].part.as_ref().unwrap().velocity
-                })
-            });
-            let n = delta.normalize_or_zero();
-            let speed = (vb - va).dot(n).max(0.);
-            for (id, sign) in ids.into_iter().zip([1., -1.]) {
-                let Some((body, i)) = id else { continue };
-                let (tree, tr) = rigs.get_mut(&body).unwrap();
-                let frame = tree.local_pose(tree.nodes[i].parent.unwrap());
+            for (body, i, m, axis, r, turn) in responses.into_iter().flatten() {
+                let tree = &mut rigs.get_mut(&body).unwrap().0;
+                let parent = tree
+                    .local_pose(tree.nodes[i].parent.unwrap())
+                    .rotation
+                    .inverse();
                 let load = tree.nodes[i].part.as_mut().unwrap();
-                let axis = tr.rotation.inverse() * n * (sign / count as f32);
-                load.pose.translation +=
-                    frame.rotation.inverse() * axis * (delta.length() - length);
-                load.velocity += axis * speed;
+                let j = stretch / k;
+                m.shift(
+                    &mut load.pose,
+                    parent * axis * (j / m.total),
+                    parent * turn * j,
+                );
+                let impulse = axis * (separating.max(0.) / k);
+                load.velocity += impulse / m.total;
+                load.momentum += r.cross(impulse);
             }
         }
     }
@@ -734,13 +764,13 @@ pub fn render(
                 .map(|(id, body, tr)| (id, (&mut body.into_inner().editor.tree, *tr)))
                 .collect();
             constrain_loads(&mut rigs, dt == 0., sel.ship);
-            let hull = rigs.get(&sel.ship).map(|(_, tr)| tr.translation);
+            let hull = rigs.get(&sel.ship).map(|(_, tr)| *tr);
             drop(rigs);
             if let Some(position) = hull
                 && let Ok((_, _, mut pose)) = bodies.get_mut(sel.ship)
-                && pose.translation != position
+                && *pose != position
             {
-                pose.translation = position;
+                *pose = position;
             }
         }
         for (id, mut body, tr) in &mut bodies {
@@ -749,6 +779,10 @@ pub fn render(
             }
             let Body { world, editor, .. } = &mut *body;
             let t = &mut editor.tree;
+            if id == sel.ship && !flexible && t.mass_revision != Some(world.revision) {
+                t.hull_mass = rigid::Mass::from_cells(world.blocks.iter());
+                t.mass_revision = Some(world.revision);
+            }
             let solid: Vec<_> = (0..t.nodes.len())
                 .map(|i| t.path(i).all(|j| t.nodes[j].collide))
                 .collect();
@@ -1145,6 +1179,8 @@ fn mooring_follows_rotated_grids_and_limits_only_a_connected_ship() {
     let ship = world.spawn_empty().id();
     let island = world.spawn_empty().id();
     let mut hull = Tree::new("Ship", "Deck");
+    let hull_blocks = VoxelWorld::single(IVec3::ZERO, BlockKind::WoodenPlank.into());
+    hull.hull_mass = rigid::Mass::from_cells(hull_blocks.blocks.iter());
     let mut shore = Tree::new("Island", "Pier");
     let dock = Transform::from_xyz(24., 1., -3.).with_rotation(Quat::from_rotation_y(0.7));
     let berth = Transform::from_xyz(18., 2., -7.).with_rotation(Quat::from_rotation_y(-0.2));
@@ -1188,6 +1224,7 @@ fn mooring_follows_rotated_grids_and_limits_only_a_connected_ship() {
         if paused {
             assert!(distance > reach);
         } else {
+            assert!(tr.rotation.angle_between(berth.rotation) > 0.01);
             assert!((distance - reach).abs() < 1e-4);
         }
     }

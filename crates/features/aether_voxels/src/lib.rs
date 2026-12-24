@@ -17,7 +17,7 @@ pub use voxelize_core as upstream;
 pub use voxelize_mesher as mesher;
 
 /// Sparse editable voxel storage shared by Aether voxel experiences.
-#[derive(Resource)]
+#[derive(Resource, Clone)]
 pub struct VoxelWorld<T> {
     pub blocks: HashMap<IVec3, T>,
     pub revision: u64,
@@ -900,3 +900,5 @@ pub fn trace_filtered(
 
 pub mod harbor;
 pub mod water;
+
+pub mod immersion;

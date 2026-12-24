@@ -60,10 +60,15 @@ fn tile(ui: &mut egui::Ui, k: BlockKind, size: f32, selected: bool, label: &str)
     );
     response.on_hover_text(k.name()).clicked()
 }
-pub fn draw(mut contexts: EguiContexts, mut state: ResMut<Build>) -> Result {
+pub fn draw(
+    mut contexts: EguiContexts,
+    mut state: ResMut<Build>,
+    immersion: Res<aether_voxels::immersion::Immersion>,
+) -> Result {
     let ctx = contexts.ctx_mut()?;
     let b = &mut *state;
     let screen = ctx.content_rect();
+    immersion.paint(ctx, screen);
     let panel = egui::Frame::new()
         .fill(BG.gamma_multiply(0.96))
         .corner_radius(9.)
@@ -100,11 +105,18 @@ pub fn draw(mut contexts: EguiContexts, mut state: ResMut<Build>) -> Result {
                         if b.objects == 1 { "object" } else { "objects" }
                     ),
                 );
+                if b.embedded {
+                    ui.colored_label(GOLD, "PLAY    ·    Esc to editor");
+                }
                 if let Some(k) = b.focus {
                     ui.label(format!("{}    ·    {} blocks", k.name(), b.count));
                 }
                 if !b.active && !b.inventory {
-                    ui.label("Click to look around    ·    Esc to release");
+                    ui.label(if b.embedded {
+                        "Click to play    ·    Esc to editor"
+                    } else {
+                        "Click to look around    ·    Esc to release"
+                    });
                 } else if b.active {
                     ui.label("LMB remove   /   RMB place   /   MMB pick");
                 }

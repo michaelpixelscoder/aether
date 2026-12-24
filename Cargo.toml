@@ -9,6 +9,7 @@ members = [
     "games/fabric_rope_demo",
     "crates/foundation/aether_app",
     "crates/features/aether_first_person",
+    "crates/features/aether_sandbox",
     "crates/features/aether_runner",
     "crates/presentation/aether_grid_ground",
     "crates/presentation/aether_voxel_render_tests",
@@ -57,6 +58,7 @@ bevy = { version = "0.18.1", default-features = false, features = [
     "zstd_rust",
 ] }
 aether_app = { path = "crates/foundation/aether_app" }
+aether_sandbox = { path = "crates/features/aether_sandbox" }
 aether_first_person = { path = "crates/features/aether_first_person" }
 aether_runner = { path = "crates/features/aether_runner" }
 aether_voxels = { path = "crates/features/aether_voxels" }

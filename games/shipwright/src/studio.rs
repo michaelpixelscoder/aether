@@ -41,6 +41,7 @@ impl DockTab {
 #[derive(Resource)]
 pub struct Studio {
     tab: DockTab,
+    pub can_deselect: bool,
     pub hover_part: Option<usize>,
     pub gizmo: Option<gizmo::Gizmo>,
     pub placing: Option<rig::Pattern>,
@@ -62,8 +63,8 @@ pub struct Studio {
     typing: bool,
     blocked: bool,
     hidden: bool,
-    hour: f32,
-    cycle: bool,
+    pub(super) hour: f32,
+    pub(super) cycle: bool,
 
     search: String,
 }
@@ -78,6 +79,7 @@ impl Default for Studio {
             held: None,
             armed: None,
             assets: vec![],
+            can_deselect: false,
             hover_part: None,
             gizmo: None,
             placing: None,
@@ -194,7 +196,7 @@ pub fn keys(
         s.action = Action::Save;
         return;
     }
-    if !sel.editing || s.placing.is_some() {
+    if s.placing.is_some() {
         return;
     }
     if ctrl {
@@ -207,7 +209,7 @@ pub fn keys(
         }
         return;
     }
-    if key(KeyR) || key(KeyG) && !keys.pressed(ShiftLeft) && !keys.pressed(ShiftRight) {
+    if !sel.editing && !body.editor.tree.deselected && (key(KeyR) || key(KeyG)) {
         s.cancel();
         s.gizmo = Some(gizmo::Gizmo {
             rotate: key(KeyR),
@@ -217,6 +219,9 @@ pub fn keys(
     }
     if key(Delete) || key(Backspace) {
         s.action = Action::Delete
+    }
+    if !sel.editing {
+        return;
     }
     if key(KeyS) || key(KeyA) {
         s.select = key(KeyS);
@@ -254,7 +259,89 @@ pub fn actions(
         ..
     } = &mut *body;
     let t = &mut e.tree;
+    if !sel.editing && (!t.picked.is_empty() || t.anchor.is_some()) {
+        t.clear();
+    } else if sel.editing && t.deselected {
+        t.select(0);
+    }
     let action = std::mem::take(&mut s.action);
+    if t.deselected && matches!(action, Action::Frame | Action::Delete | Action::Save) {
+        return;
+    }
+    if action == Action::Delete
+        && (!sel.editing
+            || t.nodes[t.focus]
+                .part
+                .as_ref()
+                .is_some_and(|p| !p.voxels.is_empty() && p.voxels.len() == t.picked.len()))
+    {
+        let id = t.focus;
+        if id == 0 || t.nodes[id].group {
+            status.0 = "Select an individual entity to delete".into();
+            return;
+        }
+        s.cancel();
+        if let Some(part) = t.nodes[id].part.take() {
+            // Keep node indices stable for the hierarchy, undo history and remote pins.
+            e.tree.deselect();
+            let mut released = vec![];
+            for owner in [sel.ship, sel.island] {
+                let Ok((mut other, _)) = bodies.get_mut(owner) else {
+                    continue;
+                };
+                let tree = &mut other.editor.tree;
+                for line in 0..tree.nodes.len() {
+                    let Some(rope) = tree.nodes[line].part.as_ref() else {
+                        continue;
+                    };
+                    for (end, pin) in rope.pins.into_iter().enumerate() {
+                        if let Some(pin) = pin
+                            && pin.body == sel.active
+                            && pin.target == Some(id)
+                        {
+                            released.push(ReleasedPin {
+                                owner,
+                                line,
+                                end,
+                                pin,
+                            });
+                            tree.bind(line, end, None);
+                        }
+                    }
+                }
+            }
+            let mut active = bodies.get_mut(sel.active).unwrap().0;
+            active.editor.undo.push(Edit {
+                changes: vec![],
+                local: None,
+                detached: Some((id, Some(part))),
+                released,
+            });
+            active.editor.redo.clear();
+        } else {
+            let changes = w
+                .blocks
+                .iter()
+                .filter(|(p, _)| t.owner(**p) == id)
+                .map(|(&pos, &b)| Change {
+                    pos,
+                    before: Some((b, id)),
+                    after: None,
+                })
+                .collect::<Vec<_>>();
+            if changes.len() == w.blocks.len() {
+                status.0 = "Keep at least one block in the scene grid".into();
+                return;
+            }
+            hierarchy::commit(w, e, changes);
+            e.tree.deselect();
+        }
+        if sel.editing {
+            s.toggle = true;
+        }
+        status.0 = "Entity deleted".into();
+        return;
+    }
     if action == Action::None {
         return;
     }
@@ -416,8 +503,43 @@ pub fn actions(
                 };
             }
         }
-        Action::Undo if sel.editing => undo(w, e),
-        Action::Redo if sel.editing => redo(w, e),
+        Action::Undo | Action::Redo => {
+            s.cancel();
+            let restoring = action == Action::Undo;
+            let history = if restoring { &e.undo } else { &e.redo };
+            let Some(edit) = history.last() else { return };
+            let released = edit.released.clone();
+            if restoring {
+                undo(w, e)
+            } else {
+                redo(w, e)
+            }
+            e.tree.refresh(w);
+            for ReleasedPin {
+                owner,
+                line,
+                end,
+                pin,
+            } in released
+            {
+                let Ok((mut other, _)) = bodies.get_mut(owner) else {
+                    continue;
+                };
+                let tree = &mut other.editor.tree;
+                if line >= tree.nodes.len() || !tree.is_rope(line) {
+                    continue;
+                }
+                let current = tree.nodes[line].part.as_ref().unwrap().pins[end];
+                if restoring && current.is_none() {
+                    tree.bind(line, end, Some(pin));
+                } else if !restoring
+                    && current.is_some_and(|p| p.body == pin.body && p.target == pin.target)
+                {
+                    tree.bind(line, end, None);
+                }
+            }
+            return;
+        }
         Action::Paint | Action::Rotate | Action::Delete | Action::Extract if sel.editing => {
             let mut local = t.free_grid();
             if local.is_some()
@@ -428,7 +550,11 @@ pub fn actions(
                 return;
             }
             let w = local.as_mut().unwrap_or(w);
-            if t.picked.is_empty() || action == Action::Delete && t.picked.len() == w.blocks.len() {
+            if action == Action::Delete && t.picked.len() == w.blocks.len() {
+                status.0 = "Keep at least one block in the scene grid".into();
+                return;
+            }
+            if t.picked.is_empty() {
                 return;
             }
             let owner = if action == Action::Extract {
@@ -574,7 +700,7 @@ fn branch(
     }
     let (row, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 23.), egui::Sense::click());
-    let chosen = active && i == tree.focus;
+    let chosen = active && !tree.deselected && i == tree.focus;
     let c = pos2(row.left() + 10. + level as f32 * 15., row.center().y);
     let p = ui.painter();
     if chosen || response.hovered() {
@@ -638,10 +764,46 @@ fn branch(
         }
     }
 }
-fn details(ui: &mut Ui, body: &mut Body, s: &mut Studio, sel: &Selection) {
+fn transform_fields(ui: &mut Ui, pose: &mut Transform, pivot: Vec3) -> bool {
+    let mut changed = false;
+    for rotation in [false, true] {
+        let (x, y, z) = pose.rotation.to_euler(EulerRot::XYZ);
+        let mut values = if rotation {
+            [x.to_degrees(), y.to_degrees(), z.to_degrees()]
+        } else {
+            pose.translation.to_array()
+        };
+        let mut edited = false;
+        ui.horizontal(|ui| {
+            for (axis, value) in ["X", "Y", "Z"].into_iter().zip(&mut values) {
+                let field = egui::DragValue::new(value)
+                    .prefix(axis)
+                    .speed(if rotation { 0.5 } else { 0.1 })
+                    .suffix(if rotation { "°" } else { "" });
+                edited |= ui.add(field).changed();
+            }
+        });
+        if edited {
+            changed = true;
+            if rotation {
+                let [x, y, z] = values.map(f32::to_radians);
+                rig::rigid::rotate_to(pose, pivot, Quat::from_euler(EulerRot::XYZ, x, y, z));
+            } else {
+                pose.translation = Vec3::from_array(values);
+            }
+        }
+    }
+    changed
+}
+fn details(ui: &mut Ui, body: &mut Body, root: &mut Transform, s: &mut Studio, sel: &Selection) {
     let editing = sel.editing;
     let t = &mut body.editor.tree;
     let id = t.focus;
+    if t.deselected {
+        label(ui, "DETAILS");
+        ui.label("Nothing selected");
+        return;
+    }
     ui.horizontal(|ui| {
         label(ui, "DETAILS");
         ui.separator();
@@ -664,6 +826,17 @@ fn details(ui: &mut Ui, body: &mut Body, s: &mut Studio, sel: &Selection) {
             },
         );
     });
+    if !editing && !t.nodes[id].group && ui.button("Delete entity").clicked() {
+        s.action = Action::Delete;
+    }
+    if editing
+        && !t.picked.is_empty()
+        && ui
+            .button(format!("Delete {} selected voxels", t.picked.len()))
+            .clicked()
+    {
+        s.action = Action::Delete;
+    }
     s.typing |= ui
         .add(egui::TextEdit::singleline(&mut t.nodes[id].name).desired_width(f32::INFINITY))
         .has_focus();
@@ -789,31 +962,24 @@ fn details(ui: &mut Ui, body: &mut Body, s: &mut Studio, sel: &Selection) {
             }
         }
     }
+    if id == 0 && t.picked.is_empty() || t.nodes[id].part.is_some() {
+        let pivot = t.pivot();
+        if let Some(part) = t.nodes[id].part.as_mut() {
+            if transform_fields(ui, &mut part.pose, pivot) {
+                part.freeze();
+            }
+        } else {
+            transform_fields(ui, root, pivot);
+        }
+    }
     if let Some(part) = t.nodes[id].part.as_mut() {
-        ui.horizontal(|ui| {
-            for v in [
-                &mut part.pose.translation.x,
-                &mut part.pose.translation.y,
-                &mut part.pose.translation.z,
-            ] {
-                ui.add(egui::DragValue::new(v).speed(0.1));
-            }
-        });
-        let (x, y, z) = part.pose.rotation.to_euler(EulerRot::XYZ);
-        let mut angles = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
-        ui.horizontal(|ui| {
-            for a in &mut angles {
-                if ui.add(egui::DragValue::new(a).suffix("°")).changed() {
-                    part.pose.rotation = Quat::from_euler(
-                        EulerRot::XYZ,
-                        angles[0].to_radians(),
-                        angles[1].to_radians(),
-                        angles[2].to_radians(),
-                    );
-                    break;
-                }
-            }
-        });
+        if let Some(m) = part.mass() {
+            ui.label(format!(
+                "Mass {:.2} · COM {:.2}, {:.2}, {:.2}",
+                m.total, m.center.x, m.center.y, m.center.z
+            ))
+            .on_hover_text("Relative mass and local center of mass in blocks");
+        }
         if let Some(p) = &mut part.sheet {
             if p.height > 1 && ui.button("Paint fabric").clicked() {
                 s.tab = DockTab::Fabric;
@@ -848,11 +1014,7 @@ fn details(ui: &mut Ui, body: &mut Body, s: &mut Studio, sel: &Selection) {
             ));
             if !t.picked.is_empty() {
                 ui.horizontal_wrapped(|ui| {
-                    for (label, a) in [
-                        ("Paint", Action::Paint),
-                        ("Rotate", Action::Rotate),
-                        ("Delete", Action::Delete),
-                    ] {
+                    for (label, a) in [("Paint", Action::Paint), ("Rotate", Action::Rotate)] {
                         if ui.button(label).clicked() {
                             s.action = a;
                         }
@@ -860,10 +1022,10 @@ fn details(ui: &mut Ui, body: &mut Body, s: &mut Studio, sel: &Selection) {
                 });
             }
         }
-        ui.label(if editing {
+        ui.label(if !editing {
             "G  Move     R  Rotate"
         } else {
-            "Tab to edit transforms"
+            "Tab for Object Mode"
         });
         ui.horizontal(|ui| {
             if ui.button("Frame  F").clicked() {
@@ -907,7 +1069,6 @@ fn details(ui: &mut Ui, body: &mut Body, s: &mut Studio, sel: &Selection) {
             for (name, a) in [
                 ("Paint", Action::Paint),
                 ("Rotate", Action::Rotate),
-                ("Delete", Action::Delete),
                 ("Separate as free voxels", Action::Detach(false)),
                 ("Group on grid", Action::Extract),
             ] {
@@ -1140,6 +1301,7 @@ fn palette(ui: &mut Ui, body: &mut Body, s: &mut Studio, editing: bool) {
 }
 
 pub fn ui(
+    mut play: ResMut<play::Session>,
     immersion: Res<water::underwater::Immersion>,
     mut contexts: EguiContexts,
     mut simulation: ResMut<rig::Simulation>,
@@ -1194,6 +1356,31 @@ pub fn ui(
                     cube(ui.painter(), r.center(), 9., ACCENT);
                     ui.label(TextStyle::new("SHIPWRIGHT").size(14.).strong());
                     ui.add_space(10.);
+                    if ui
+                        .button(
+                            TextStyle::new(if play.has_snapshot() {
+                                "▶ Resume"
+                            } else {
+                                "▶ Play"
+                            })
+                            .color(ACCENT)
+                            .strong(),
+                        )
+                        .on_hover_text("Play this scene in first person. Esc returns to editing.")
+                        .clicked()
+                    {
+                        s.cancel();
+                        play.start = true;
+                    }
+                    if ui
+                        .add_enabled(play.has_snapshot(), egui::Button::new("↺ Reset"))
+                        .on_hover_text("Discard changes since the first Play and restore the scene")
+                        .clicked()
+                    {
+                        s.cancel();
+                        play.reset = true;
+                    }
+                    ui.separator();
                     ui.menu_button("File", |ui| {
                         if ui.button("Switch level     I").clicked() {
                             s.switch = true;
@@ -1255,13 +1442,13 @@ pub fn ui(
                             "Drag    Orbit  •  Middle drag    Pan",
                             "Scroll    Zoom  •  F    Frame",
                             "A    Build  •  S    Select",
-                            "G    Move  •  R    Rotate",
+                            "Object Mode    G Move  •  R Rotate",
                             "Add    Two clicks pin fabric or rope",
                             "Hold right for 1s    Remove",
                             "Build    Shift click removes, Alt click rotates",
                             "Select    Ctrl click toggles",
-                            "Shift click    Line from anchor",
-                            "Shift + Space click    Volume",
+                            "Shift click    Box from last voxel",
+                            "Ctrl + Shift click    Add box",
                             "Esc    Clear or cancel",
                         ] {
                             ui.label(text);
@@ -1286,6 +1473,9 @@ pub fn ui(
                     let mut body = bodies.get_mut(sel.active).unwrap().0;
                     let t = &mut body.editor.tree;
                     for i in t.path(t.focus).collect::<Vec<_>>().into_iter().rev() {
+                        if t.deselected {
+                            break;
+                        }
                         ui.colored_label(DIM, "›");
                         if ui.button(&t.nodes[i].name).clicked() {
                             t.select(i);
@@ -1338,7 +1528,8 @@ pub fn ui(
                             .auto_shrink([false, false])
                             .id_salt("props")
                             .show(ui, |ui| {
-                                details(ui, &mut bodies.get_mut(sel.active).unwrap().0, s, &sel)
+                                let (mut body, mut root) = bodies.get_mut(sel.active).unwrap();
+                                details(ui, &mut body, &mut root, s, &sel)
                             });
                     });
                 ui.horizontal(|ui| {
@@ -1521,7 +1712,7 @@ pub fn ui(
                             } else if !sel.editing {
                                 "Click an object".into()
                             } else if s.select {
-                                "Shift line  •  + Space box".into()
+                                "Shift box  •  Ctrl Shift add".into()
                             } else {
                                 bodies
                                     .get(sel.active)
@@ -1732,4 +1923,142 @@ fn paint(ui: &mut Ui, s: &mut Studio, body: &mut Body) {
                 .rect_filled(rect.shrink(0.35), 0., C::from_rgb(r, g, b));
         }
     });
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    fn scene() -> (App, Entity) {
+        let mut app = App::new();
+        let mut tree = Tree::new("Ship", "Deck");
+        tree.attach(
+            "Weight",
+            rig::Part {
+                voxels: vec![(IVec3::ZERO, BlockKind::Iron.into())],
+                ..default()
+            },
+            false,
+        );
+        let ship = app
+            .world_mut()
+            .spawn((
+                Body {
+                    world: VoxelWorld::single(IVec3::ZERO, BlockKind::Stone.into()),
+                    editor: EditorState { tree, ..default() },
+                    palette: &BlockKind::ALL,
+                },
+                Transform::default(),
+            ))
+            .id();
+        app.init_resource::<Studio>()
+            .init_resource::<DebugState>()
+            .init_resource::<BlueprintStatus>()
+            .init_resource::<harbor::Scenes>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(Selection {
+                active: ship,
+                ship,
+                island: Entity::PLACEHOLDER,
+                hovered: None,
+                editing: false,
+            });
+        (app, ship)
+    }
+    #[test]
+    fn transforms_only_activate_in_object_mode() {
+        let (mut app, _) = scene();
+        app.add_systems(Update, keys);
+        for editing in [true, false] {
+            app.world_mut().resource_mut::<Selection>().editing = editing;
+            for key in [KeyCode::KeyG, KeyCode::KeyR] {
+                let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                input.reset_all();
+                input.press(key);
+                app.update();
+                assert_eq!(
+                    app.world_mut()
+                        .resource_mut::<Studio>()
+                        .gizmo
+                        .take()
+                        .map(|g| g.rotate),
+                    (!editing).then_some(key == KeyCode::KeyR)
+                );
+            }
+        }
+    }
+    #[test]
+    fn delete_free_entity_and_undo_preserve_grid() {
+        let (mut app, ship) = scene();
+        let mut tree = Tree::new("Island", "Ground");
+        tree.attach(
+            "Line",
+            rig::Part::span(Vec3::Y * 3., Vec3::ZERO, rig::Pattern::new(4, 1)),
+            false,
+        );
+        let line = tree.focus;
+        tree.bind(
+            line,
+            1,
+            Some(rig::Pin {
+                body: ship,
+                target: Some(2),
+                point: Vec3::Y * 0.5,
+            }),
+        );
+        let island = app
+            .world_mut()
+            .spawn((
+                Body {
+                    world: VoxelWorld::single(IVec3::ZERO, BlockKind::Stone.into()),
+                    editor: EditorState { tree, ..default() },
+                    palette: &BlockKind::ALL,
+                },
+                Transform::default(),
+            ))
+            .id();
+        app.world_mut().resource_mut::<Selection>().island = island;
+        app.add_systems(Update, actions);
+        for (action, exists) in [
+            (Action::Delete, false),
+            (Action::Undo, true),
+            (Action::Redo, false),
+        ] {
+            app.world_mut().resource_mut::<Studio>().action = action;
+            app.update();
+            let body = app.world().get::<Body>(ship).unwrap();
+            assert_eq!(body.world.blocks.len(), 1);
+            assert_eq!(body.editor.tree.nodes[2].part.is_some(), exists);
+            assert_eq!(body.editor.tree.deselected, !exists);
+            let line = app.world().get::<Body>(island).unwrap().editor.tree.nodes[line]
+                .part
+                .as_ref()
+                .unwrap();
+            assert_eq!(line.pins[1].is_some(), exists);
+        }
+    }
+    #[test]
+    fn sky_click_clears_selection_but_camera_drag_does_not() {
+        let (mut app, ship) = scene();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<water::Water>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_systems(Update, edit_voxels);
+        let mut input = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+        input.press(MouseButton::Left);
+        input.release(MouseButton::Left);
+        app.world_mut().resource_mut::<Studio>().can_deselect = true;
+        for distance in [18., 0.] {
+            app.world_mut()
+                .get_mut::<Body>(ship)
+                .unwrap()
+                .editor
+                .drag_distance = distance;
+            app.update();
+            let t = &app.world().get::<Body>(ship).unwrap().editor.tree;
+            assert_eq!(t.deselected, distance == 0.);
+            if t.deselected {
+                assert_eq!(t.bounds().count, 0);
+            }
+        }
+    }
 }
