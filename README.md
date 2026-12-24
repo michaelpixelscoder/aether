@@ -91,6 +91,11 @@ Click the viewport to capture the mouse. **Esc** releases it.
   suspended. Placing blocks extends the targeted object. Touching a separate
   object does not weld it. Edits last until you reload the level.
 
+On touch screens, drag the scene to look and use the on-screen movement and
+action buttons. Tap a hotbar slot to select it; use **Inventory** to assign
+blocks and close the inventory. Hold **Crouch / down** with **Move object** to
+move an object inward.
+
 ### Skyway Runner
 
 Skyway Runner at `/game/runner/` follows a 238 m route across six voxel islands.
@@ -103,7 +108,7 @@ The fabric and rope lab is available at `/game/fabric-rope-demo/`.
 
 Fabric and rope controls: A/D moves the right anchor, W toggles wind, X cuts a rope, T tears a fabric connection, 1–3 compare tile orientation treatments, P pauses, N single-steps, and R resets the canonical scene.
 
-Runner controls: Left/Right Arrow or A/D changes lane and Space jumps. While airborne, Space toggles the glider on or off. Jump near a glowing anchor and hold F or E to attach the rope; release to launch with your swing momentum. Mobile supports horizontal swipes, swipe-up for jump/glide toggle, and touch-and-hold for the rope.
+Runner controls: Left/Right Arrow or A/D changes lane and Space jumps. While airborne, Space toggles the glider on or off. Jump near a glowing anchor and hold F or E to attach the rope; release to launch with your swing momentum. Mobile offers on-screen steering, jump/glide, and swing buttons. It also supports horizontal swipes, swipe-up for jump/glide toggle, and touch-and-hold on the scene for the rope.
 
 The browser build is a single-page host. `lobby_web` contains the shared Bevy engine and all game plugins; `web/lobby-loader.js` preloads and instantiates that engine while the lobby is visible, then selects one game plugin on click without reloading the document. Game URLs are updated with the History API, and `web/games.json` declares each game's plugin dependency and assets. The generated route aliases allow direct refreshes of `/game/<name>/` to return to the same shell.
 

@@ -59,6 +59,7 @@ pub struct Build {
     objects: usize,
     mode: &'static str,
     skip: bool,
+    touch: bool,
     #[cfg(target_arch = "wasm32")]
     locked: bool,
 }
@@ -78,6 +79,7 @@ impl Default for Build {
             objects: 1,
             mode: "Walk",
             skip: false,
+            touch: false,
             #[cfg(target_arch = "wasm32")]
             locked: false,
         }
@@ -87,18 +89,25 @@ pub fn controls(
     mut b: ResMut<Build>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
+    touches: Res<bevy::input::touch::Touches>,
     mut wheel: MessageReader<MouseWheel>,
     mut cursor: Single<&mut CursorOptions, With<PrimaryWindow>>,
     window: Single<&Window, With<PrimaryWindow>>,
 ) {
     b.skip = false;
+    if !b.embedded && (touches.any_just_pressed() || keys.just_pressed(KeyCode::F13)) {
+        b.touch = true;
+        if !b.inventory {
+            b.active = true;
+        }
+    }
     #[cfg(target_arch = "wasm32")]
     {
         // Escape can be consumed by the browser before Bevy sees the key.
         let locked = web_sys::window()
             .and_then(|w| w.document())
             .is_some_and(|doc| doc.pointer_lock_element().is_some());
-        if b.locked && !locked {
+        if !b.touch && b.locked && !locked {
             b.exit = b.embedded && b.active && !b.inventory && window.focused;
             b.active = false;
         }
@@ -110,19 +119,19 @@ pub fn controls(
         b.inventory = false;
     } else if keys.just_pressed(KeyCode::KeyE) {
         b.inventory = !b.inventory;
-        b.active = false;
+        b.active = b.touch && !b.inventory;
     } else if !b.inventory && !b.active && mouse.just_pressed(MouseButton::Left) {
         b.active = true;
         b.skip = true;
     }
-    let grab = if b.active {
+    let grab = if b.active && !b.touch {
         CursorGrabMode::Locked
     } else {
         CursorGrabMode::None
     };
     if cursor.grab_mode != grab {
         cursor.grab_mode = grab;
-        cursor.visible = !b.active;
+        cursor.visible = !b.active || b.touch;
     }
     for (i, &key) in BlockKind::KEYS[..9].iter().enumerate() {
         if keys.just_pressed(key) {
@@ -149,6 +158,12 @@ pub fn edit(
     >,
 ) {
     build.placed = None;
+    let remove = (!build.touch && mouse.just_pressed(MouseButton::Left))
+        || (build.touch && keys.just_pressed(KeyCode::KeyZ));
+    let place = (!build.touch && mouse.just_pressed(MouseButton::Right))
+        || (build.touch && keys.just_pressed(KeyCode::KeyX));
+    let pick = (!build.touch && mouse.just_pressed(MouseButton::Middle))
+        || (build.touch && keys.just_pressed(KeyCode::KeyC));
     let (cam, motion) = *player;
     let hit = bodies
         .iter()
@@ -158,7 +173,7 @@ pub fn edit(
                 t.rotation.inverse() * *cam.forward(),
                 &g.cells,
                 8.,
-                |b| !mouse.just_pressed(MouseButton::Right) || !aether_voxels::water::liquid(b),
+                |b| !place || !aether_voxels::water::liquid(b),
             )
             .map(|(d, h)| (d, id, h))
         })
@@ -195,10 +210,10 @@ pub fn edit(
             q,
         )
     };
-    if mouse.just_pressed(MouseButton::Middle) {
+    if pick {
         let index = build.slot;
         build.slots[index] = block.kind;
-    } else if mouse.just_pressed(MouseButton::Left) {
+    } else if remove {
         let (_, mut g, tr) = bodies.get_mut(id).unwrap();
         for part in g.remove(h.cell) {
             let mut child = commands.spawn((part, *tr));
@@ -210,7 +225,7 @@ pub fn edit(
             commands.entity(id).despawn();
         }
         *marker.1 = Visibility::Hidden;
-    } else if mouse.just_pressed(MouseButton::Right) {
+    } else if place {
         let dest = p + h.normal;
         if occupied(dest) || intersects(dest) {
             return;
@@ -248,6 +263,80 @@ pub fn edit(
         bodies.get_mut(id).unwrap().2.translation += delta;
     }
 }
+#[test]
+fn touch_controls_activate_without_grabbing_and_reopen_inventory() {
+    let mut app = App::new();
+    app.init_resource::<Build>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<bevy::input::touch::Touches>()
+        .add_message::<MouseWheel>()
+        .add_systems(Update, controls);
+    let window = app
+        .world_mut()
+        .spawn((Window::default(), CursorOptions::default(), PrimaryWindow))
+        .id();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::F13);
+    app.update();
+    assert!(app.world().resource::<Build>().active);
+    assert_eq!(
+        app.world().get::<CursorOptions>(window).unwrap().grab_mode,
+        CursorGrabMode::None
+    );
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset_all();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyE);
+    app.update();
+    assert!(app.world().resource::<Build>().inventory);
+    assert!(!app.world().resource::<Build>().active);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset_all();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyE);
+    app.update();
+    assert!(!app.world().resource::<Build>().inventory);
+    assert!(app.world().resource::<Build>().active);
+}
+
+#[test]
+fn touch_build_actions_do_not_use_ui_mouse_clicks() {
+    let mut app = App::new();
+    app.init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .insert_resource(Build {
+            active: true,
+            touch: true,
+            ..default()
+        })
+        .add_systems(Update, edit);
+    let ground = app.world_mut().spawn(grid::meadow()).id();
+    app.world_mut().spawn((
+        FirstPersonPlayer::default(),
+        movement::Motion::default(),
+        Transform::from_xyz(0., 2., 6.),
+    ));
+    app.world_mut()
+        .spawn((Target, Visibility::Hidden, Transform::default()));
+    let count = app.world().get::<Grid>(ground).unwrap().cells.len();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+    assert_eq!(app.world().get::<Grid>(ground).unwrap().cells.len(), count);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyZ);
+    app.update();
+    assert!(app.world().get::<Grid>(ground).unwrap().cells.len() < count);
+}
+
 #[test]
 fn detached_brick_moves_and_accepts_new_blocks_independently() {
     let mut app = App::new();

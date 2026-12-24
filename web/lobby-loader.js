@@ -9,6 +9,7 @@ const gameTitle = document.getElementById("game-title");
 const gameHelp = document.getElementById("game-help");
 const gameLoadingTitle = document.getElementById("game-loading-title");
 const gameHeader = document.getElementById("game-header");
+const touchControls = document.getElementById("touch-controls");
 const basePath = "__AETHER_PREFIX__";
 const sitePath = path => `${basePath}${path}`;
 const engineUrl = sitePath("/lobby_web_bg.wasm");
@@ -17,6 +18,66 @@ let host;
 let manifest = [];
 let activeGame;
 let engineReady;
+
+function setupTouchControls(game) {
+  if (game !== "runner" && game !== "sandbox") return;
+  const pad = touchControls.querySelector(".touch-pad");
+  const actions = touchControls.querySelector(".touch-actions");
+  const buttons = game === "runner"
+    ? [["Space", "Jump / glide"], ["KeyF", "Swing"]]
+    : [["KeyE", "Inventory"], ["KeyZ", "Remove"], ["KeyX", "Place"], ["KeyC", "Pick"],
+       ["KeyG", "Move object"], ["KeyR", "Run"], ["ShiftLeft", "Crouch / down"],
+       ["Space", "Jump / up"], ["KeyF", "Swing"]];
+  if (game === "runner") {
+    pad.innerHTML = '<div><button type="button" data-key="ArrowLeft" aria-label="Steer left">◀</button> <button type="button" data-key="ArrowRight" aria-label="Steer right">▶</button></div>';
+  }
+  for (const [key, label] of buttons) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.key = key;
+    button.textContent = label;
+    actions.append(button);
+  }
+  touchControls.classList.add(`${game}-controls`);
+  touchControls.hidden = false;
+  const held = new Map();
+  const send = (type, code) => canvas.dispatchEvent(new KeyboardEvent(type, {
+    bubbles: true, code, key: code === "Space" ? " " : code.startsWith("Key") ? code.slice(3).toLowerCase() : code,
+  }));
+  const release = pointerId => {
+    const button = held.get(pointerId);
+    if (!button) return;
+    held.delete(pointerId);
+    button.classList.remove("is-pressed");
+    if (![...held.values()].some(other => other.dataset.key === button.dataset.key)) {
+      send("keyup", button.dataset.key);
+    }
+  };
+  touchControls.addEventListener("pointerdown", event => {
+    const button = event.target.closest("button[data-key]");
+    if (!button || held.has(event.pointerId)) return;
+    event.preventDefault();
+    canvas.focus();
+    button.setPointerCapture(event.pointerId);
+    if (game === "sandbox") {
+      send("keydown", "F13");
+      send("keyup", "F13");
+      if (button.dataset.key === "KeyE") touchControls.classList.toggle("inventory-open");
+    }
+    if (![...held.values()].some(other => other.dataset.key === button.dataset.key)) {
+      send("keydown", button.dataset.key);
+    }
+    held.set(event.pointerId, button);
+    button.classList.add("is-pressed");
+  });
+  touchControls.addEventListener("pointerup", event => release(event.pointerId));
+  touchControls.addEventListener("pointercancel", event => release(event.pointerId));
+  touchControls.addEventListener("lostpointercapture", event => release(event.pointerId));
+  window.addEventListener("blur", () => {
+    [...held.keys()].forEach(release);
+    touchControls.classList.remove("inventory-open");
+  });
+}
 
 function setBar(element, value) {
   element.style.transform = `scaleX(${Math.max(0, Math.min(1, value))})`;
@@ -118,6 +179,7 @@ async function selectGame(id, updateUrl) {
     document.body.classList.add("sandbox-mode");
     canvas.addEventListener("contextmenu", event => event.preventDefault());
   }
+  setupTouchControls(game.id);
   if (game.id === "sandbox" || game.id === "shipwright") {
     // Chromium can report the lock transition as a jump back to the origin.
     const ignoreWarp = event => {
