@@ -389,6 +389,8 @@ mod tests {
             .init_resource::<DebugState>()
             .init_resource::<BlueprintStatus>()
             .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<bevy::input::touch::Touches>()
+            .add_message::<bevy::input::touch::TouchInput>()
             .init_resource::<ButtonInput<KeyCode>>()
             .add_message::<MouseWheel>()
             .add_message::<MouseMotion>()
