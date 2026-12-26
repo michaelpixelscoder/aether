@@ -129,6 +129,12 @@ impl Part {
     pub fn freeze(&mut self) {
         self.velocity = Vec3::ZERO;
         self.momentum = Vec3::ZERO;
+        if let Some(state) = &mut self.flight {
+            let (level, brake) = (state.level, state.brake);
+            *state = default();
+            state.level = level;
+            state.brake = brake;
+        }
         for n in &mut self.graph.nodes {
             n.previous_position = n.position;
         }
@@ -207,6 +213,7 @@ pub struct Pin {
 
 #[derive(Clone)]
 pub struct Part {
+    pub flight: Option<aether_sandbox::flight::State>,
     pub pins: [Option<Pin>; 2],
     pub pose: Transform,
     pub sheet: Option<Pattern>,
@@ -219,6 +226,7 @@ pub struct Part {
 impl Default for Part {
     fn default() -> Self {
         Self {
+            flight: None,
             pins: [None; 2],
             pose: Transform::IDENTITY,
             sheet: None,
@@ -659,6 +667,41 @@ pub(super) struct RigidMesh {
     cells: Vec<(IVec3, Block)>,
 }
 
+use aether_sandbox::flight::Rotor;
+
+pub(super) fn spin_rotors(
+    play: Res<play::Session>,
+    mut rotors: Query<(&ChildOf, &Rotor, &mut Transform)>,
+    meshes: Query<(&ChildOf, Option<&RigidMesh>)>,
+    bodies: Query<&Body>,
+) {
+    for (parent, rotor, mut pose) in &mut rotors {
+        let Ok((owner, mesh)) = meshes.get(parent.parent()) else {
+            continue;
+        };
+        let Ok(body) = bodies.get(owner.parent()) else {
+            continue;
+        };
+        let Some(mesh) = mesh else {
+            pose.rotation = body
+                .editor
+                .flight
+                .as_ref()
+                .map_or(Quat::IDENTITY, |s| rotor.rotation(s));
+            continue;
+        };
+        let state = body
+            .editor
+            .tree
+            .nodes
+            .get(mesh.node)
+            .and_then(|node| node.part.as_ref())
+            .and_then(|part| part.flight.as_ref())
+            .filter(|_| play.running);
+        pose.rotation = state.map_or(Quat::IDENTITY, |s| rotor.rotation(s));
+    }
+}
+
 pub(super) fn rigid_meshes(
     mut commands: Commands,
     bodies: Query<(Entity, &Body)>,
@@ -719,7 +762,16 @@ pub(super) fn rigid_meshes(
                     ChildOf(id),
                 ))
                 .id();
-            let blocks = part.voxels.iter().copied().collect();
+            let mut blocks = part.voxels.iter().copied().collect();
+            let devices = aether_sandbox::machines::detect(&blocks);
+            aether_sandbox::models::spawn(
+                &mut commands,
+                parent,
+                &mut blocks,
+                &devices,
+                &mut meshes,
+                &mut materials,
+            );
             spawn_blocks(
                 &mut commands,
                 parent,
@@ -735,6 +787,7 @@ pub(super) fn rigid_meshes(
 }
 
 pub fn render(
+    play: Res<play::Session>,
     debug: Res<DebugState>,
     mut commands: Commands,
     mut bodies: Query<(Entity, &mut Body, &mut Transform)>,
@@ -801,6 +854,56 @@ pub fn render(
                     solid: &solid,
                 };
                 let part = t.nodes[i].part.as_mut().unwrap();
+                if play.running && part.flight.is_some() {
+                    continue;
+                }
+                // Preview the same unpiloted controller in the Dynamic menu.
+                if !play.running
+                    && dt > 0.
+                    && part.dynamic
+                    && !part.voxels.is_empty()
+                    && part
+                        .voxels
+                        .iter()
+                        .any(|(_, b)| b.kind == BlockKind::Crystal)
+                {
+                    let cells = part.voxels.iter().copied().collect();
+                    let bus = aether_sandbox::flight::Bus::inspect(&cells);
+                    if !bus.devices.is_empty() {
+                        let state = part.flight.get_or_insert_default();
+                        let parent = *tr * frame;
+                        let mut pose = parent * part.pose;
+                        state.velocity =
+                            tr.rotation * part.velocity / aether_voxels::BLOCKS_PER_METRE;
+                        let inv = tr.compute_affine().inverse();
+                        state.hover(
+                            &cells,
+                            &world.blocks,
+                            inv,
+                            &mut pose,
+                            &bus,
+                            sim.gravity,
+                            dt,
+                            |candidate| {
+                                let local = inv * candidate.compute_affine();
+                                solid[i]
+                                    && cells.keys().any(|p| {
+                                        let q =
+                                            local.transform_point3(p.as_vec3()).round().as_ivec3();
+                                        grid.occupied(q) && !water::liquid(&world.blocks[&q])
+                                    })
+                            },
+                        );
+                        part.pose.translation =
+                            parent.rotation.inverse() * (pose.translation - parent.translation);
+                        part.pose.rotation =
+                            (parent.rotation.inverse() * pose.rotation).normalize();
+                        part.velocity = tr.rotation.inverse()
+                            * state.velocity
+                            * aether_voxels::BLOCKS_PER_METRE;
+                        continue;
+                    }
+                }
                 part.simulate(
                     frame,
                     tr.rotation.inverse()

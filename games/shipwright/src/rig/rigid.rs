@@ -1,22 +1,7 @@
 //! Unit cubes. Momentum and velocity live in the enclosing grid frame.
 use super::*;
 
-fn weight(kind: BlockKind) -> f32 {
-    use BlockKind::*;
-    match kind {
-        Iron => 7.85,
-        Brass => 8.5,
-        Stone | Glass | Crystal => 2.5,
-        StoneWall => 2.2,
-        ReinforcedStone => 3.,
-        ReinforcedWood => 1.2,
-        Dirt | Grass | Path | BrickWall | Plaster => 1.7,
-        Leaf | Bush | Flower | Foam | Canvas => 0.1,
-        Rope | WoodenPlank | Trunk | Branch | Fir | Oak => 0.65,
-        Lantern | Water | Roof => 1.,
-    }
-}
-
+use aether_sandbox::machines::weight;
 #[derive(Clone, Copy)]
 pub(crate) struct Mass {
     pub total: f32,

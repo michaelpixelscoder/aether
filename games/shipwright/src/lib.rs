@@ -97,6 +97,8 @@ pub fn configure(app: &mut App) {
             (
                 aether_sandbox::controls,
                 play::follow,
+                aether_sandbox::flight::scan,
+                aether_sandbox::flight::update,
                 aether_sandbox::movement::drive,
                 aether_sandbox::edit,
                 aether_sandbox::indicators,
@@ -113,6 +115,7 @@ pub fn configure(app: &mut App) {
             studio::lighting,
             rig::render,
             rig::rigid_meshes,
+            rig::spin_rotors,
         )
             .chain(),
     );
@@ -203,8 +206,11 @@ fn blueprint_block(value: u8) -> Block {
                 GrainAxis::Z
             },
         },
-        8..=58 => Block {
-            kind: BlockKind::ALL[((value - 8) / 3) as usize],
+        8..=88 => Block {
+            kind: aether_sandbox::ITEMS
+                .into_iter()
+                .find(|k| *k as u8 == (value - 8) / 3)
+                .unwrap_or_default(),
             axis: [GrainAxis::X, GrainAxis::Y, GrainAxis::Z][((value - 8) % 3) as usize],
         },
         _ => BlockKind::WoodenPlank.into(),
@@ -236,6 +242,7 @@ struct Edit {
 
 #[derive(Clone)]
 struct EditorState {
+    flight: Option<aether_sandbox::flight::State>,
     tree: hierarchy::Tree,
     material: BlockKind,
     hover: Option<Hit>,
@@ -261,6 +268,7 @@ struct DebugState {
 impl Default for EditorState {
     fn default() -> Self {
         Self {
+            flight: None,
             tree: default(),
             material: BlockKind::WoodenPlank,
             hover: None,
@@ -828,8 +836,7 @@ fn update_hover(
                 hit.cell + hit.normal
             };
             if source || !grid.blocks.contains_key(&target) {
-                transform.translation = frame.transform_point(target.as_vec3());
-                transform.rotation = frame.rotation;
+                *transform = aether_sandbox::machines::highlight(&grid.blocks, target, frame);
                 *visibility = Visibility::Visible;
             }
             return;
@@ -929,8 +936,7 @@ fn update_hover(
     {
         return;
     }
-    transform.translation = pose.transform_point(target.as_vec3());
-    transform.rotation = pose.rotation;
+    *transform = aether_sandbox::machines::highlight(&body.world.blocks, target, *pose);
     *visibility = Visibility::Visible;
 }
 
@@ -1080,6 +1086,36 @@ fn edit_voxels(
     let mut active = bodies.get_mut(owner).unwrap();
     let Body { world, editor, .. } = &mut *active;
     let Some(hit) = editor.hover else { return };
+    if let Some(kind) = studio.machine {
+        let local = editor.tree.free_grid();
+        let grid = local.as_ref().unwrap_or(world);
+        let Some(face) = kind.mount(hit.normal, aether_sandbox::machines::FACES[studio.facing])
+        else {
+            status.0 = "Wheels mount on sides. Other machinery mounts on top.".into();
+            return;
+        };
+        let cells = kind.footprint(hit.cell + hit.normal, face);
+        if cells.iter().any(|(p, _)| {
+            grid.blocks.contains_key(p)
+                || local.is_none() && id == selection.island && !harbor::inside(*p)
+        }) {
+            status.0 = "Choose a clear face with room for the whole machine".into();
+            return;
+        }
+        let owner = editor.tree.owner(hit.cell);
+        let changes = cells
+            .into_iter()
+            .map(|(pos, b)| hierarchy::Change {
+                pos,
+                before: None,
+                after: Some((b, owner)),
+            })
+            .collect();
+        hierarchy::commit(world, editor, changes);
+        studio.cancel();
+        status.0 = format!("Installed {}", kind.name());
+        return;
+    }
     let removing = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     if let Some(mut local) = editor.tree.free_grid() {
         if studio.armed.is_some() {
@@ -1136,6 +1172,18 @@ fn apply_click(
     let Some(&source) = world.blocks.get(&hit.cell) else {
         return;
     };
+    if removing && let Some(m) = aether_sandbox::machines::at(&world.blocks, hit.cell) {
+        let changes = m
+            .cells()
+            .map(|pos| hierarchy::Change {
+                pos,
+                before: Some((world.blocks[&pos], editor.tree.owner(pos))),
+                after: None,
+            })
+            .collect();
+        hierarchy::commit(world, editor, changes);
+        return;
+    }
     let owner = editor.tree.owner(hit.cell);
     let before = Some((source, owner));
     let (pos, before, after) = if rotate {
@@ -1208,10 +1256,20 @@ fn sync_voxel_scene(
             ChildOf(selection.ship),
         ))
         .id();
+    let mut blocks = blocks.clone();
+    let devices = aether_sandbox::machines::detect(&blocks);
+    aether_sandbox::models::spawn(
+        &mut commands,
+        parent,
+        &mut blocks,
+        &devices,
+        &mut meshes,
+        &mut materials,
+    );
     spawn_blocks(
         &mut commands,
         parent,
-        blocks,
+        &blocks,
         *debug,
         &mut meshes,
         &mut materials,
@@ -1609,7 +1667,7 @@ mod tests {
     #[test]
     fn palette_preserves_every_kind_and_axis() {
         let mut indices = std::collections::HashSet::new();
-        for kind in BlockKind::ALL {
+        for kind in aether_sandbox::ITEMS {
             for axis in [GrainAxis::X, GrainAxis::Y, GrainAxis::Z] {
                 let b = Block { kind, axis };
                 let index = blueprint_index(b);
@@ -1641,7 +1699,7 @@ mod tests {
         let mut world = new_ship_world();
         let original = world.blocks.clone();
         let mut editor = EditorState::default();
-        let cell = IVec3::new(-12, 18, 6);
+        let cell = IVec3::new(-12, 19, 6);
         apply_click(
             &mut world,
             &mut editor,

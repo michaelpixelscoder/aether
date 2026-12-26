@@ -1,6 +1,7 @@
 //! Play uses the same controls and collision grids as standalone Sandbox.
 //! Editor bodies stay authoritative for rendering, water and rig simulation.
 use super::*;
+use aether_sandbox::flight::{Fixed, State};
 use aether_sandbox::{Build, FirstPersonPlayer, Grid, Line, SplitFrom, Target, movement::Motion};
 
 struct Snapshot {
@@ -18,9 +19,10 @@ struct Snapshot {
 pub(super) struct Session {
     pub start: bool,
     pub reset: bool,
-    running: bool,
+    pub running: bool,
     snapshot: Option<Snapshot>,
     player: Option<Entity>,
+    last_station: Option<(Entity, usize)>,
     view: Option<(Transform, Projection, DebugState)>,
 }
 impl Session {
@@ -64,6 +66,57 @@ fn source(cells: &HashMap<IVec3, Block>) -> IVec3 {
             .unwrap_or_default()
     }
 }
+// Only face-connected cells on a dynamic grid can share commands.
+// Keep the largest component in the original node so its identity survives.
+fn separate_machines(editor: &mut EditorState) {
+    let tree = &mut editor.tree;
+    for i in 0..tree.nodes.len() {
+        let Some(part) = tree.nodes[i].part.as_ref() else {
+            continue;
+        };
+        if !part.dynamic || part.voxels.is_empty() {
+            continue;
+        }
+        let cells = part.voxels.iter().copied().collect();
+        if aether_sandbox::machines::detect(&cells).is_empty() {
+            continue;
+        }
+        let mut grid = Grid {
+            source: source(&cells),
+            cells,
+        };
+        let mut pieces = grid.separate();
+        if pieces.is_empty() {
+            continue;
+        }
+        for piece in &mut pieces {
+            if piece.cells.len() > grid.cells.len() {
+                std::mem::swap(piece, &mut grid);
+            }
+        }
+        let parent = tree.nodes[i].parent.unwrap();
+        let original = tree.nodes[i].part.as_mut().unwrap();
+        original.voxels = grid.cells.into_iter().collect();
+        let pose = original.pose;
+        let velocity = original.velocity;
+        let flight = original.flight.map(State::detached);
+        original.flight = flight;
+        for piece in pieces {
+            let child = tree.add(parent, "Detached voxels", false);
+            tree.nodes[child].part = Some(Box::new(rig::Part {
+                dynamic: true,
+                pose,
+                velocity,
+                flight,
+                voxels: piece.cells.into_iter().collect(),
+                ..default()
+            }));
+        }
+        editor.undo.clear();
+        editor.redo.clear();
+    }
+}
+
 pub(super) fn transition(
     mut commands: Commands,
     mut session: ResMut<Session>,
@@ -139,6 +192,11 @@ pub(super) fn transition(
             time: time.elapsed_secs(),
         });
     }
+    for (id, mut body, _) in &mut bodies {
+        if scenes.island || id == selection.ship {
+            separate_machines(&mut body.editor);
+        }
+    }
     let (_, body, root) = bodies
         .get(if scenes.island {
             selection.island
@@ -179,10 +237,70 @@ pub(super) fn transition(
         local.y += 1.;
     }
     let spawn = root.transform_point(local);
+    let active = selection.active;
+    let station = bodies
+        .iter()
+        .filter(|(id, _, _)| scenes.island || *id == selection.ship)
+        .flat_map(|(id, b, t)| {
+            b.editor
+                .tree
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(move |(i, n)| {
+                    let part = n.part.as_ref()?;
+                    if !part.dynamic || part.voxels.is_empty() {
+                        return None;
+                    }
+                    let cells = part.voxels.iter().copied().collect();
+                    let station =
+                        aether_sandbox::machines::detect(&cells)
+                            .into_iter()
+                            .find(|m| {
+                                matches!(
+                                    m.kind,
+                                    aether_sandbox::machines::Kind::Helm
+                                        | aether_sandbox::machines::Kind::Seat
+                                )
+                            })?;
+                    let frame = *t * b.editor.tree.local_pose(i);
+                    let f = station.face.as_vec3();
+                    let pos = station.base.as_vec3() - f * 5.
+                        + Vec3::Y * (0.51 + aether_sandbox::movement::STAND);
+                    Some((
+                        id == active && b.editor.tree.focus == i,
+                        frame.transform_point(pos),
+                        frame.rotation * f,
+                    ))
+                })
+        })
+        .find(|s| s.0)
+        .or_else(|| {
+            if active != selection.ship {
+                return None;
+            }
+            let (_, ship, frame) = bodies.get(selection.ship).ok()?;
+            let helm = aether_sandbox::flight::Bus::inspect(&ship.world.blocks).station()?;
+            let f = helm.face.as_vec3();
+            let pos =
+                helm.base.as_vec3() - 5. * f + Vec3::Y * (aether_sandbox::movement::STAND - 0.49);
+            Some((true, frame.transform_point(pos), frame.rotation * f))
+        });
+    let spawn = station.map_or(spawn, |s| s.1);
+    build.gravity = sim.gravity;
     build.enter(spawn);
+    // Resuming keeps the player in place unless a different vehicle was selected.
+    let target = station.map(|_| (active, bodies.get(active).unwrap().1.editor.tree.focus));
+    if target.is_some()
+        && target != session.last_station
+        && let Some(old) = session.player.take()
+    {
+        commands.entity(old).despawn();
+    }
+    session.last_station = target;
     if session.player.is_none() {
         let heading = if scenes.island { Vec3::X } else { Vec3::NEG_X };
-        let forward = root.rotation * heading;
+        let forward = station.map_or(root.rotation * heading, |s| s.2);
         let yaw = (-forward.x).atan2(-forward.z);
         let ctrl = FirstPersonPlayer {
             yaw,
@@ -201,7 +319,7 @@ pub(super) fn transition(
         if !scenes.island && id != selection.ship {
             continue;
         }
-        commands.spawn((
+        let mut main = commands.spawn((
             Link {
                 body: id,
                 node: None,
@@ -212,6 +330,12 @@ pub(super) fn transition(
                 cells: default(),
             },
         ));
+        if id == selection.island {
+            main.insert(Fixed);
+        } else if let Some(state) = b.editor.flight {
+            main.insert(state);
+        }
+        let main_id = main.id();
         for (i, n) in b.editor.tree.nodes.iter().enumerate() {
             let Some(p) = &n.part else { continue };
             if p.voxels.is_empty() {
@@ -222,7 +346,7 @@ pub(super) fn transition(
                 node: Some(i),
             };
             let cells = p.voxels.iter().copied().collect();
-            commands.spawn((
+            let mut proxy = commands.spawn((
                 link,
                 link.pose(b, *root),
                 Grid {
@@ -230,6 +354,14 @@ pub(super) fn transition(
                     cells,
                 },
             ));
+            if id == selection.ship {
+                proxy.insert(aether_sandbox::flight::CarriedBy(main_id));
+            }
+            if !p.dynamic {
+                proxy.insert(Fixed);
+            } else if let Some(state) = p.flight {
+                proxy.insert(state);
+            }
         }
     }
     session.view = Some((*camera.2, camera.3.clone(), *debug));
@@ -246,11 +378,17 @@ pub(super) fn transition(
 // The swap itself is not a gameplay edit.
 pub(super) fn follow(
     mut bodies: Query<(&mut Body, &Transform), Without<Grid>>,
-    mut proxies: Query<(&Link, &mut Grid, &mut Transform), Without<Body>>,
+    mut proxies: Query<(&Link, &mut Grid, &mut Transform, Option<&mut State>), Without<Body>>,
 ) {
-    for (link, mut grid, mut tr) in &mut proxies {
+    for (link, mut grid, mut tr, state) in &mut proxies {
         let (mut body, root) = bodies.get_mut(link.body).unwrap();
         *tr.bypass_change_detection() = link.pose(&body, *root);
+        // Rope constraints can change velocity after the last flight step.
+        if let (Some(i), Some(mut state)) = (link.node, state)
+            && let Some(part) = &body.editor.tree.nodes[i].part
+        {
+            state.velocity = root.rotation * part.velocity / aether_voxels::BLOCKS_PER_METRE;
+        }
         if link.node.is_none() {
             std::mem::swap(
                 &mut grid.bypass_change_detection().cells,
@@ -262,10 +400,29 @@ pub(super) fn follow(
 pub(super) fn apply(
     mut commands: Commands,
     build: Res<Build>,
+    flights: Query<&State>,
     mut bodies: Query<(&mut Body, &mut Transform), Without<Grid>>,
     mut grids: Query<(Entity, &mut Grid, Ref<Transform>, &Link)>,
     splits: Query<(Entity, &Grid, &Transform, &SplitFrom), Without<Link>>,
 ) {
+    if let Some((vehicle, _)) = build.pilot.station
+        && let Ok((_, _, _, link)) = grids.get(vehicle)
+        && link.node.is_none()
+    {
+        for (mut body, _) in &mut bodies {
+            let tree = &mut body.editor.tree;
+            for i in 0..tree.nodes.len() {
+                let n = &tree.nodes[i];
+                if matches!(n.name.as_str(), "Bow mooring" | "Stern mooring")
+                    && n.part
+                        .as_ref()
+                        .is_some_and(|p| p.pins[1].is_some_and(|pin| pin.body == link.body))
+                {
+                    tree.bind(i, 1, None);
+                }
+            }
+        }
+    }
     for (id, mut grid, tr, link) in &mut grids {
         let (mut body, mut root) = bodies.get_mut(link.body).unwrap();
         if link.node.is_none() {
@@ -274,16 +431,27 @@ pub(super) fn apply(
                 &mut body.bypass_change_detection().world.blocks,
             );
         }
-        // Only a Sandbox grab writes this transform with change detection.
-        if tr.is_changed() && !tr.is_added() {
-            if let Some(i) = link.node {
-                let delta = tr.translation - link.pose(&body, *root).translation;
-                let tree = &mut body.editor.tree;
-                let parent = tree.local_pose(tree.nodes[i].parent.unwrap());
-                tree.nodes[i].part.as_mut().unwrap().pose.translation +=
-                    parent.rotation.inverse() * (root.rotation.inverse() * delta);
-            } else {
-                root.translation = tr.translation;
+        if let Some(i) = link.node {
+            let frame = *root
+                * body
+                    .editor
+                    .tree
+                    .local_pose(body.editor.tree.nodes[i].parent.unwrap());
+            let part = body.editor.tree.nodes[i].part.as_mut().unwrap();
+            part.flight = flights.get(id).ok().copied();
+            if let Some(state) = part.flight {
+                part.velocity =
+                    root.rotation.inverse() * state.velocity * aether_voxels::BLOCKS_PER_METRE;
+            }
+            if tr.is_changed() && (!tr.is_added() || part.flight.is_some()) {
+                part.pose.translation =
+                    frame.rotation.inverse() * (tr.translation - frame.translation);
+                part.pose.rotation = (frame.rotation.inverse() * tr.rotation).normalize();
+            }
+        } else {
+            body.editor.flight = flights.get(id).ok().copied();
+            if tr.is_changed() {
+                *root = *tr;
             }
         }
         if !grid.is_changed() || grid.is_added() {
@@ -325,8 +493,14 @@ pub(super) fn apply(
         };
         let (mut body, root) = bodies.get_mut(link.body).unwrap();
         let tree = &mut body.editor.tree;
+        let parent = link.node.and_then(|i| tree.nodes[i].part.as_ref());
+        let dynamic = parent.is_some_and(|p| p.dynamic);
+        let velocity = parent.map_or(Vec3::ZERO, |p| p.velocity);
         let i = tree.add(0, "Detached voxels", false);
         tree.nodes[i].part = Some(Box::new(rig::Part {
+            dynamic,
+            velocity,
+            flight: flights.get(id).ok().copied(),
             pose: Transform::from_translation(
                 root.rotation.inverse() * (tr.translation - root.translation),
             )
@@ -334,6 +508,9 @@ pub(super) fn apply(
             voxels: grid.cells.iter().map(|(&p, &b)| (p, b)).collect(),
             ..default()
         }));
+        if !dynamic {
+            commands.entity(id).insert(Fixed);
+        }
         commands.entity(id).remove::<SplitFrom>().insert(Link {
             body: link.body,
             node: Some(i),
@@ -375,8 +552,7 @@ pub(super) fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn play_edit_escape_resume_and_reset() {
+    fn scene() -> (App, Entity, Entity, Transform) {
         let mut app = App::new();
         app.init_resource::<Session>()
             .init_resource::<studio::Studio>()
@@ -401,6 +577,8 @@ mod tests {
                     (
                         aether_sandbox::controls,
                         follow,
+                        aether_sandbox::flight::scan,
+                        aether_sandbox::flight::update,
                         aether_sandbox::movement::drive,
                         aether_sandbox::edit,
                         aether_sandbox::indicators,
@@ -462,7 +640,156 @@ mod tests {
             hovered: None,
             editing: false,
         });
+        (app, ship, camera, orbit)
+    }
+
+    #[test]
+    fn disconnected_engine_cannot_lift_the_helm() {
+        use aether_sandbox::{flight::Bus, machines::Kind};
+        let (mut app, ship, _, _) = scene();
+        let mut body = app.world_mut().get_mut::<Body>(ship).unwrap();
+        let mut voxels = Kind::Helm.footprint(IVec3::ZERO, IVec3::X);
+        voxels.extend(Kind::Gravity.footprint(IVec3::X * 8, IVec3::X));
+        body.editor.tree.attach(
+            "Pieces",
+            rig::Part {
+                dynamic: true,
+                voxels,
+                ..default()
+            },
+            false,
+        );
+        separate_machines(&mut body.editor);
+        let parts: Vec<_> = body
+            .editor
+            .tree
+            .nodes
+            .iter()
+            .filter_map(|n| n.part.as_ref())
+            .collect();
+        assert_eq!(parts.len(), 2);
+        for part in parts {
+            let bus = Bus::inspect(&part.voxels.iter().copied().collect());
+            assert_eq!(bus.station().is_some(), bus.lift == 0.);
+        }
+    }
+
+    #[test]
+    fn cloudrunner_can_launch_from_its_own_helm() {
+        let (mut app, ship, _, _) = scene();
+        let w = app.world_mut();
+        let (world, tree) = cloudrunner::build();
+        let mut hull = w.get_mut::<Body>(ship).unwrap();
+        hull.world = world;
+        hull.editor.tree = tree;
+        w.resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(1. / 60.));
         w.resource_mut::<Session>().start = true;
+        app.update();
+        assert!(app.world().resource::<Build>().pilot.nearby.is_some());
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyE);
+        app.update();
+        assert!(app.world().resource::<Build>().pilot.station.is_some());
+        let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        input.reset_all();
+        input.press(KeyCode::Space);
+        input.press(KeyCode::KeyW);
+        for _ in 0..40 {
+            app.update();
+        }
+        let pose = app.world().get::<Transform>(ship).unwrap();
+        assert!(
+            pose.translation.y > 1. && pose.translation.x < -0.2,
+            "{pose:?}"
+        );
+    }
+
+    #[test]
+    fn fly_escape_resume_and_reset() {
+        let (mut app, ship, _, _) = scene();
+        let start = Vec3::new(0., 30., 50.);
+        let w = app.world_mut();
+        w.get_mut::<Body>(ship).unwrap().editor.tree.attach(
+            "Skiff",
+            rig::Part {
+                dynamic: true,
+                pose: Transform::from_translation(start),
+                voxels: aether_sandbox::machines::skiff().into_iter().collect(),
+                ..default()
+            },
+            false,
+        );
+        w.resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(1. / 60.));
+        w.resource_mut::<Session>().start = true;
+        app.update();
+        assert!(app.world().resource::<Build>().pilot.nearby.is_some());
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .reset_all();
+        let press = |app: &mut App, key| {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key)
+        };
+        press(&mut app, KeyCode::KeyE);
+        app.update();
+        assert!(app.world().resource::<Build>().pilot.station.is_some());
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        press(&mut app, KeyCode::Space);
+        press(&mut app, KeyCode::KeyW);
+        for _ in 0..40 {
+            app.update();
+        }
+        press(&mut app, KeyCode::Escape);
+        app.update();
+        let position = |app: &App| {
+            app.world()
+                .get::<Body>(ship)
+                .unwrap()
+                .editor
+                .tree
+                .nodes
+                .last()
+                .unwrap()
+                .part
+                .as_ref()
+                .unwrap()
+                .pose
+                .translation
+        };
+        let end = position(&app);
+        assert!(end.x > start.x + 1. && end.y > start.y + 1., "{end}");
+        assert!(!app.world().resource::<Session>().running);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.world_mut().resource_mut::<Session>().start = true;
+        app.update();
+        assert!(position(&app).distance(end) < 1.);
+        press(&mut app, KeyCode::Escape);
+        app.update();
+        app.world_mut().resource_mut::<Session>().reset = true;
+        app.update();
+        assert_eq!(position(&app), start);
+    }
+
+    #[test]
+    fn play_edit_escape_resume_and_reset() {
+        let (mut app, ship, camera, orbit) = scene();
+        app.world_mut().resource_mut::<Session>().start = true;
         app.update();
         let player = app.world().resource::<Session>().player.unwrap();
         assert!(app.world().resource::<Session>().running);

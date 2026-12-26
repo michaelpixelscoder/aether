@@ -1,6 +1,9 @@
 //! First-person controls, block editing and HUD shared by Sandbox and Shipwright.
+pub mod flight;
 pub mod grid;
+pub use aether_voxels::machines;
 mod markers;
+pub mod models;
 pub mod movement;
 pub mod ui;
 pub use aether_first_person::FirstPersonPlayer;
@@ -45,6 +48,8 @@ pub const ITEMS: [BlockKind; 27] = [
 ];
 #[derive(Resource, Clone)]
 pub struct Build {
+    pub pilot: flight::Pilot,
+    pub gravity: f32,
     pub embedded: bool,
     pub exit: bool,
     pub spawn: Vec3,
@@ -66,6 +71,8 @@ pub struct Build {
 impl Default for Build {
     fn default() -> Self {
         Self {
+            pilot: default(),
+            gravity: 9.81,
             embedded: false,
             exit: false,
             spawn: grid::SPAWN,
@@ -117,12 +124,27 @@ pub fn controls(
     if !window.focused || b.exit || keys.just_pressed(KeyCode::Escape) {
         b.active = false;
         b.inventory = false;
-    } else if keys.just_pressed(KeyCode::KeyE) {
+    } else if keys.just_pressed(KeyCode::KeyE)
+        && (b.inventory || b.pilot.station.is_none() && b.pilot.nearby.is_none())
+    {
         b.inventory = !b.inventory;
         b.active = b.touch && !b.inventory;
     } else if !b.inventory && !b.active && mouse.just_pressed(MouseButton::Left) {
         b.active = true;
         b.skip = true;
+    }
+    // E can also board a helm. Mirror the actual inventory state on touch.
+    #[cfg(target_arch = "wasm32")]
+    if b.touch
+        && (keys.just_pressed(KeyCode::KeyE) || keys.just_pressed(KeyCode::Escape))
+        && let Some(pad) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|doc| doc.get_element_by_id("touch-controls"))
+    {
+        let _ = pad.set_attribute(
+            "data-inventory",
+            if b.inventory { "open" } else { "closed" },
+        );
     }
     let grab = if b.active && !b.touch {
         CursorGrabMode::Locked
@@ -151,6 +173,7 @@ pub fn edit(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     player: Single<(&Transform, &movement::Motion), With<FirstPersonPlayer>>,
+    states: Query<&flight::State>,
     mut bodies: Query<(Entity, &mut Grid, &mut Transform), Without<FirstPersonPlayer>>,
     mut marker: Single<
         (&mut Transform, &mut Visibility),
@@ -158,12 +181,16 @@ pub fn edit(
     >,
 ) {
     build.placed = None;
+    if build.pilot.station.is_some() {
+        *marker.1 = Visibility::Hidden;
+        return;
+    }
     let remove = (!build.touch && mouse.just_pressed(MouseButton::Left))
         || (build.touch && keys.just_pressed(KeyCode::KeyZ));
     let place = (!build.touch && mouse.just_pressed(MouseButton::Right))
         || (build.touch && keys.just_pressed(KeyCode::KeyX));
     let pick = (!build.touch && mouse.just_pressed(MouseButton::Middle))
-        || (build.touch && keys.just_pressed(KeyCode::KeyC));
+        || (build.touch && keys.just_pressed(KeyCode::KeyP));
     let (cam, motion) = *player;
     let hit = bodies
         .iter()
@@ -187,8 +214,7 @@ pub fn edit(
     let block = g.cells[&h.cell];
     build.focus = Some((block.kind, p));
     build.count = g.cells.len();
-    marker.0.translation = tr.transform_point(p.as_vec3());
-    marker.0.rotation = tr.rotation;
+    *marker.0 = machines::highlight(&g.cells, p, *tr);
     *marker.1 = Visibility::Visible;
     if !build.active || build.skip {
         return;
@@ -217,6 +243,9 @@ pub fn edit(
         let (_, mut g, tr) = bodies.get_mut(id).unwrap();
         for part in g.remove(h.cell) {
             let mut child = commands.spawn((part, *tr));
+            if let Ok(state) = states.get(id) {
+                child.insert(state.detached());
+            }
             if build.embedded {
                 child.insert(SplitFrom(id));
             }
@@ -248,7 +277,7 @@ pub fn edit(
             .cells
             .insert(h.cell + h.normal, Block { kind, axis });
     } else if keys.just_pressed(KeyCode::KeyG) {
-        let shift = if keys.pressed(KeyCode::ShiftLeft) {
+        let shift = if keys.pressed(KeyCode::AltLeft) {
             -h.normal
         } else {
             h.normal
@@ -410,6 +439,7 @@ fn inventory_is_the_union_of_both_editor_palettes() {
 
 impl Build {
     pub fn enter(&mut self, spawn: Vec3) {
+        self.pilot = default();
         self.embedded = true;
         self.spawn = spawn;
         self.active = false;

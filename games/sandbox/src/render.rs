@@ -110,6 +110,15 @@ pub fn setup(
 }
 #[derive(Component, Default)]
 pub struct FlowState(water::Water);
+use aether_sandbox::flight::{Bus, Rotor, State};
+pub fn spin_rotors(states: Query<&State>, mut rotors: Query<(&ChildOf, &Rotor, &mut Transform)>) {
+    for (parent, rotor, mut tr) in &mut rotors {
+        if let Ok(state) = states.get(parent.parent()) {
+            tr.rotation = rotor.rotation(state);
+        }
+    }
+}
+
 pub fn rebuild(
     mut cmd: Commands,
     mut grids: Query<
@@ -117,6 +126,7 @@ pub fn rebuild(
             Entity,
             &Grid,
             Has<grid::Cloudrunner>,
+            Option<&Bus>,
             Option<&mut FlowState>,
         ),
         Changed<Grid>,
@@ -128,7 +138,7 @@ pub fn rebuild(
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let p = &*palette;
-    for (id, g, ship, state) in &mut grids {
+    for (id, g, ship, bus, state) in &mut grids {
         for (child, parent) in &old {
             if parent.parent() == id {
                 cmd.entity(child).despawn();
@@ -153,77 +163,99 @@ pub fn rebuild(
         } else if state.is_some() {
             cmd.entity(id).remove::<FlowState>();
         }
-        let mut add = |batch: SurfaceBatch, mat: &Handle<StandardMaterial>, wind: Option<Bend>| {
-            if batch.positions.is_empty() {
-                return;
+        let modeled = bus.map(|bus| {
+            let mut cells = g.cells.clone();
+            for entity in aether_sandbox::models::spawn(
+                &mut cmd,
+                id,
+                &mut cells,
+                &bus.devices,
+                &mut meshes,
+                &mut materials,
+            ) {
+                cmd.entity(entity).insert(Layer);
             }
-            let mesh = if mat == &p.atlas {
-                terrain::textured(batch)
-            } else {
-                batch.into_mesh()
-            };
-            let mut e = cmd.spawn((
-                ChildOf(id),
-                Layer,
-                Mesh3d(meshes.add(mesh)),
-                MeshMaterial3d(mat.clone()),
-            ));
-            if let Some(w) = wind {
-                e.insert(w);
+            cells
+        });
+        let mut draw = |id: Entity, cells: &grid::Cells, ship: bool, cmd: &mut Commands| {
+            let mut add =
+                |batch: SurfaceBatch, mat: &Handle<StandardMaterial>, wind: Option<Bend>| {
+                    if batch.positions.is_empty() {
+                        return;
+                    }
+                    let mesh = if mat == &p.atlas {
+                        terrain::textured(batch)
+                    } else {
+                        batch.into_mesh()
+                    };
+                    let mut e = cmd.spawn((
+                        ChildOf(id),
+                        Layer,
+                        Mesh3d(meshes.add(mesh)),
+                        MeshMaterial3d(mat.clone()),
+                    ));
+                    if let Some(w) = wind {
+                        e.insert(w);
+                    }
+                };
+            if ship {
+                let (sail, ropes) = rigging();
+                add(sail, &p.sail, None);
+                add(ropes, &p.details[&Rope], None);
             }
+            let data = terrain::surfaces(cells, false);
+            add(data.faces, &p.atlas, None);
+            let bend = Bend::canopy(&data.foliage, 0.095);
+            add(data.foliage, &p.atlas, Some(bend));
+            add(data.plates, &p.iron, None);
+            add(data.iron, &p.iron, None);
+            for kind in [WoodenPlank, ReinforcedWood] {
+                let boards = board_surfaces(cells, kind, WOOD);
+                add(boards.grain, &p.wood, None);
+                add(boards.cuts, &p.end, None);
+                add(boards.borders, &p.edge, None);
+                add(boards.pins, &p.brass, None);
+            }
+            for part in aether_voxels::greedy_mesh_filtered(
+                cells,
+                |b| !water::liquid(&b),
+                |m| matches!(m.kind, Glass | Crystal | Brass) || p.details.contains_key(&m.kind),
+            ) {
+                let mat = match part.material.kind {
+                    Glass => &p.glass,
+                    Crystal => &p.crystal,
+                    Brass => &p.brass,
+                    k => &p.details[&k],
+                };
+                add(SurfaceBatch::clamped(part), mat, None);
+            }
+            let mut herbs = SurfaceBatch::default();
+            for (&pos, b) in cells {
+                if b.kind != Grass
+                    || g.cells.contains_key(&(pos + IVec3::Y))
+                    || (pos.x * 17 + pos.z * 37).rem_euclid(5) > 1
+                {
+                    continue;
+                }
+                for j in -1i32..=1 {
+                    let origin = pos.as_vec3() + Vec3::new(j as f32 * 0.13, 0.49, 0.);
+                    herbs.quad(
+                        origin,
+                        Vec3::X * 0.08,
+                        Vec3::new(j as f32 * 0.1, 0.29 - 0.055 * j.abs() as f32, 0.),
+                        [0., 0., 1., 1.],
+                        [0.2, 0.41, 0.038, 1.],
+                    );
+                }
+            }
+            let bend = Bend::tips(&herbs, 0.15);
+            add(herbs, &p.herbs, Some(bend));
         };
-        if ship {
-            let (sail, ropes) = rigging();
-            add(sail, &p.sail, None);
-            add(ropes, &p.details[&Rope], None);
+        if let Some(cells) = modeled {
+            draw(id, &cells, ship, &mut cmd);
+        } else {
+            draw(id, &g.cells, ship, &mut cmd);
         }
-        let data = terrain::surfaces(&g.cells, false);
-        add(data.faces, &p.atlas, None);
-        let bend = Bend::canopy(&data.foliage, 0.095);
-        add(data.foliage, &p.atlas, Some(bend));
-        add(data.plates, &p.iron, None);
-        add(data.iron, &p.iron, None);
-        for kind in [WoodenPlank, ReinforcedWood] {
-            let boards = board_surfaces(&g.cells, kind, WOOD);
-            add(boards.grain, &p.wood, None);
-            add(boards.cuts, &p.end, None);
-            add(boards.borders, &p.edge, None);
-            add(boards.pins, &p.brass, None);
-        }
-        for part in aether_voxels::greedy_mesh_filtered(
-            &g.cells,
-            |b| !water::liquid(&b),
-            |m| matches!(m.kind, Glass | Crystal | Brass) || p.details.contains_key(&m.kind),
-        ) {
-            let mat = match part.material.kind {
-                Glass => &p.glass,
-                Crystal => &p.crystal,
-                Brass => &p.brass,
-                k => &p.details[&k],
-            };
-            add(SurfaceBatch::clamped(part), mat, None);
-        }
-        let mut herbs = SurfaceBatch::default();
-        for (&pos, b) in &g.cells {
-            if b.kind != Grass
-                || g.cells.contains_key(&(pos + IVec3::Y))
-                || (pos.x * 17 + pos.z * 37).rem_euclid(5) > 1
-            {
-                continue;
-            }
-            for j in -1i32..=1 {
-                let origin = pos.as_vec3() + Vec3::new(j as f32 * 0.13, 0.49, 0.);
-                herbs.quad(
-                    origin,
-                    Vec3::X * 0.08,
-                    Vec3::new(j as f32 * 0.1, 0.29 - 0.055 * j.abs() as f32, 0.),
-                    [0., 0., 1., 1.],
-                    [0.2, 0.41, 0.038, 1.],
-                );
-            }
-        }
-        let bend = Bend::tips(&herbs, 0.15);
-        add(herbs, &p.herbs, Some(bend));
     }
 }
 #[test]
@@ -362,6 +394,20 @@ pub fn moorings(
     }
     for entity in &old {
         cmd.entity(entity).despawn();
+    }
+    if island
+        .compute_affine()
+        .inverse()
+        .transform_point3(pose.translation)
+        .distance(
+            aether_voxels::harbor::transform()
+                .compute_affine()
+                .inverse()
+                .transform_point3(Vec3::ZERO),
+        )
+        > 2.
+    {
+        return;
     }
     let mut batch = SurfaceBatch::default();
     for (a, b) in aether_voxels::harbor::moorings(&ship.cells, &pose, &island) {

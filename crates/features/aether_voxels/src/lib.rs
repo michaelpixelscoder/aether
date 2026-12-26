@@ -1,5 +1,6 @@
 mod blocks;
 pub mod detail;
+pub mod machines;
 pub use blocks::BlockKind;
 pub mod terrain;
 pub mod wind;

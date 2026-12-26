@@ -80,10 +80,29 @@ pub(super) fn switch_scene(
 
 pub(super) fn body() -> Body {
     let (world, layout) = island();
+    use aether_sandbox::machines::*;
+    let mut tree = super::hierarchy::Tree::from(layout);
+    for (name, blocks, pos) in [
+        ("Pier rover", rover(), ROAD),
+        ("Lake launch", launch(), LAKE),
+    ] {
+        tree.select(0);
+        tree.attach(
+            name,
+            super::rig::Part {
+                dynamic: true,
+                voxels: blocks.into_iter().collect(),
+                pose: Transform::from_translation(pos),
+                ..default()
+            },
+            false,
+        );
+    }
+    tree.select(0);
     Body {
         world,
         editor: super::EditorState {
-            tree: layout.into(),
+            tree,
             material: BlockKind::Grass,
             ..default()
         },
@@ -239,7 +258,10 @@ impl IslandRender for Island {
     fn from_world(world: &VoxelWorld) -> Self {
         let mut map = Self::empty();
         for (&p, b) in &world.blocks {
-            let k = CELLS[PALETTE.iter().position(|&kind| kind == b.kind).unwrap()];
+            let Some(index) = PALETTE.iter().position(|&kind| kind == b.kind) else {
+                continue;
+            };
+            let k = CELLS[index];
             map.put(p.x, p.y, p.z, k);
         }
         map
@@ -538,6 +560,46 @@ pub(super) fn load(
     for id in &previous {
         commands.entity(id).despawn();
     }
+    // Keep terrain baking separate from installed machine models and imported materials.
+    let mut terrain;
+    let island = if island.blocks.values().any(|b| !PALETTE.contains(&b.kind)) {
+        terrain = island.clone();
+        let devices = aether_sandbox::machines::detect(&terrain.blocks);
+        let parent = commands
+            .spawn((
+                Scenery,
+                IslandMesh,
+                ChildOf(selection.island),
+                Visibility::Inherited,
+                Transform::IDENTITY,
+            ))
+            .id();
+        aether_sandbox::models::spawn(
+            &mut commands,
+            parent,
+            &mut terrain.blocks,
+            &devices,
+            &mut meshes,
+            &mut materials,
+        );
+        let other = terrain
+            .blocks
+            .extract_if(|_, b| !PALETTE.contains(&b.kind))
+            .collect();
+        super::spawn_blocks(
+            &mut commands,
+            parent,
+            &other,
+            *debug,
+            &mut meshes,
+            &mut materials,
+            &assets,
+            &maps,
+        );
+        &terrain
+    } else {
+        island
+    };
     let layers = Island::from_world(island).mesh(island, *debug, &water);
     use aether_voxels::wind::Bend;
     super::water::render::spawn(

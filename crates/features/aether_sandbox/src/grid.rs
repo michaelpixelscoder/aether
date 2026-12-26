@@ -10,13 +10,21 @@ pub struct Grid {
 }
 impl Grid {
     pub fn remove(&mut self, cell: IVec3) -> Vec<Grid> {
-        if self.cells.remove(&cell).is_none() || self.cells.is_empty() {
+        let removed =
+            machines::at(&self.cells, cell).map_or_else(|| vec![cell], |m| m.cells().collect());
+        if !self.cells.contains_key(&cell) {
+            return vec![];
+        }
+        for p in &removed {
+            self.cells.remove(p);
+        }
+        if self.cells.is_empty() {
             return vec![];
         }
         // Only components touching the cut can have lost their connection.
-        let mut seeds: Vec<_> = IVec3::AXES
+        let mut seeds: Vec<_> = removed
             .into_iter()
-            .flat_map(|d| [cell + d, cell - d])
+            .flat_map(|p| IVec3::AXES.into_iter().flat_map(move |d| [p + d, p - d]))
             .filter(|p| self.cells.contains_key(p))
             .collect();
         if !self.cells.contains_key(&self.source) {
@@ -25,9 +33,8 @@ impl Grid {
                 .copied()
                 .unwrap_or_else(|| *self.cells.keys().next().unwrap());
         }
-        let mut parts = Vec::new();
         if seeds.len() < 2 {
-            return parts;
+            return vec![];
         }
         // Flood from the source first. A normal surface edit can stop as soon
         // as all the neighbours of the cut are known to still be connected.
@@ -39,7 +46,7 @@ impl Grid {
             }
             seeds.retain(|q| *q != p);
             if seeds.is_empty() {
-                return parts;
+                return vec![];
             }
             for d in IVec3::AXES {
                 for q in [p + d, p - d] {
@@ -49,6 +56,27 @@ impl Grid {
                 }
             }
         }
+        self.extract(seeds)
+    }
+
+    /// Editor selections may span several disconnected pieces before the first cut.
+    pub fn separate(&mut self) -> Vec<Grid> {
+        let mut seeds: Vec<_> = self.cells.keys().copied().collect();
+        seeds.sort_unstable_by_key(|p| p.to_array());
+        if seeds.is_empty() {
+            return vec![];
+        }
+        let mut parts = self.extract(seeds);
+        let keep = parts
+            .iter()
+            .position(|g| g.cells.contains_key(&self.source))
+            .unwrap_or(0);
+        *self = parts.swap_remove(keep);
+        parts
+    }
+
+    fn extract(&mut self, seeds: Vec<IVec3>) -> Vec<Grid> {
+        let mut parts = Vec::new();
         for start in seeds {
             if !self.cells.contains_key(&start) {
                 continue;
@@ -87,6 +115,25 @@ pub fn harbor(commands: &mut Commands) {
         },
         Island,
     ));
+    commands.spawn((
+        Grid {
+            cells: machines::skiff(),
+            source: IVec3::ZERO,
+        },
+        Transform::from_translation(machines::BERTH),
+    ));
+    for (cells, pos) in [
+        (machines::rover(), machines::ROAD),
+        (machines::launch(), machines::LAKE),
+    ] {
+        commands.spawn((
+            Grid {
+                cells,
+                source: IVec3::ZERO,
+            },
+            Transform::from_translation(pos),
+        ));
+    }
     let ship = harbor::cloudrunner().0;
     let pose = harbor::transform().compute_affine().inverse();
     let pose = Transform::from_matrix(Mat4::from(pose));
@@ -108,7 +155,7 @@ pub fn harbor(commands: &mut Commands) {
             cells: harbor::anvil().into_iter().collect(),
             source: IVec3::ZERO,
         },
-        pose * Transform::from_xyz(-22., 20., 8.),
+        Transform::from_xyz(163., 22., -7.),
     ));
 }
 #[cfg(test)]

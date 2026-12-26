@@ -71,8 +71,12 @@ pub(super) fn mode(
         return;
     }
     if std::mem::take(&mut studio.toggle) {
+        let machine = studio.machine;
         studio.cancel();
         selection.editing = !selection.editing;
+        if selection.editing {
+            studio.machine = machine;
+        }
         selection.hovered = None;
         if scenes.island
             && let Ok(mut orbit) = camera.single_mut()

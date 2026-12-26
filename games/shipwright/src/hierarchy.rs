@@ -160,6 +160,14 @@ impl Tree {
             return Bounds::default();
         }
         if self.nodes[self.focus].part.is_some() {
+            if !self.picked.is_empty() {
+                let mut b = Bounds::default();
+                let frame = self.local_pose(self.focus);
+                for p in &self.picked {
+                    b.add(frame.transform_point(p.as_vec3()).round().as_ivec3());
+                }
+                return b;
+            }
             return self.free_bounds();
         }
         if self.picked.is_empty() {
@@ -185,10 +193,21 @@ impl Tree {
                     self.picked.insert(q);
                 }
             }
-        } else {
-            if !self.picked.insert(p) {
-                self.picked.remove(&p);
+            for machine in aether_sandbox::machines::detect(&w.blocks) {
+                if machine.cells().any(|q| self.picked.contains(&q)) {
+                    self.picked.extend(machine.cells());
+                }
             }
+        } else if let Some(machine) = aether_sandbox::machines::at(&w.blocks, p) {
+            if self.picked.contains(&p) {
+                for q in machine.cells() {
+                    self.picked.remove(&q);
+                }
+            } else {
+                self.picked.extend(machine.cells());
+            }
+        } else if !self.picked.insert(p) {
+            self.picked.remove(&p);
         }
         self.anchor = Some(p);
     }
@@ -460,4 +479,20 @@ impl From<aether_voxels::harbor::Layout> for Tree {
         tree.owners = layout.owners;
         tree
     }
+}
+
+#[test]
+fn select_toggle_and_box_include_whole_machine() {
+    use aether_sandbox::machines::Kind;
+    let mut t = Tree::new("Test", "Hull");
+    let mut w = VoxelWorld::single(IVec3::NEG_Y, BlockKind::WoodenPlank.into());
+    w.blocks
+        .extend(Kind::Helm.footprint(IVec3::ZERO, IVec3::NEG_Z));
+    t.pick(&w, IVec3::Y, false, false);
+    assert_eq!(t.picked.len(), w.blocks.len() - 1);
+    t.pick(&w, IVec3::ZERO, false, true);
+    assert!(t.picked.is_empty());
+    t.pick(&w, IVec3::NEG_Y, false, false);
+    t.pick(&w, IVec3::ZERO, true, false);
+    assert_eq!(t.picked.len(), w.blocks.len());
 }

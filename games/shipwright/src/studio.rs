@@ -20,6 +20,7 @@ enum Action {
     Release(usize, usize),
     Group,
     EntityGroup,
+    Skiff,
     Copy(usize),
     Float(usize),
     Import,
@@ -43,6 +44,8 @@ pub struct Studio {
     tab: DockTab,
     pub can_deselect: bool,
     pub hover_part: Option<usize>,
+    pub machine: Option<aether_sandbox::machines::Kind>,
+    pub facing: usize,
     pub gizmo: Option<gizmo::Gizmo>,
     pub placing: Option<rig::Pattern>,
     pub pin: Option<rig::Pin>,
@@ -81,6 +84,8 @@ impl Default for Studio {
             assets: vec![],
             can_deselect: false,
             hover_part: None,
+            machine: None,
+            facing: 0,
             gizmo: None,
             placing: None,
             pin: None,
@@ -120,6 +125,7 @@ impl Studio {
         }
     }
     pub fn cancel(&mut self) {
+        self.machine = None;
         self.gizmo = None;
         self.placing = None;
         self.pin = None;
@@ -411,6 +417,37 @@ pub fn actions(
             s.cloud
                 .request("/copy", Some(serde_json::to_vec(&s.assets[i].key).unwrap()));
             status.0 = "Copying to code…".into();
+        }
+        Action::Skiff => {
+            let mut berth = if sel.active == sel.island {
+                aether_sandbox::machines::BERTH + Vec3::Y * 4.
+            } else {
+                Vec3::new(0., 29., 46.)
+            };
+            let cells = aether_sandbox::machines::skiff();
+            while t.nodes.iter().enumerate().any(|(i, n)| {
+                n.part.as_ref().is_some_and(|p| !p.voxels.is_empty())
+                    && t.local_pose(i).translation.distance(berth) < 23.
+            }) || cells
+                .keys()
+                .any(|p| w.blocks.contains_key(&(*p + berth.as_ivec3())))
+            {
+                berth.z += 24.;
+            }
+            t.select(0);
+            t.attach(
+                "Aether skiff",
+                rig::Part {
+                    dynamic: true,
+                    pose: Transform::from_translation(berth),
+                    voxels: cells.into_iter().collect(),
+                    ..default()
+                },
+                false,
+            );
+            s.cancel();
+            s.action = Action::Frame;
+            status.0 = "Skiff ready · Play, click to focus, E at the helm".into();
         }
         Action::EntityGroup => {
             let center = t.bounds().center();
@@ -804,12 +841,19 @@ fn details(ui: &mut Ui, body: &mut Body, root: &mut Transform, s: &mut Studio, s
         ui.label("Nothing selected");
         return;
     }
+    let selected_machine = t.anchor.filter(|p| t.picked.contains(p)).and_then(|p| {
+        let local = t.free_grid();
+        aether_sandbox::machines::at(&local.as_ref().unwrap_or(&body.world).blocks, p)
+            .filter(|m| m.cells().count() == t.picked.len())
+    });
     ui.horizontal(|ui| {
         label(ui, "DETAILS");
         ui.separator();
         ui.colored_label(
             ACCENT,
-            if !t.picked.is_empty() {
+            if let Some(machine) = selected_machine {
+                machine.kind.name()
+            } else if !t.picked.is_empty() {
                 "Voxel selection"
             } else if let Some(part) = &t.nodes[id].part {
                 if t.nodes[id].group {
@@ -832,7 +876,10 @@ fn details(ui: &mut Ui, body: &mut Body, root: &mut Transform, s: &mut Studio, s
     if editing
         && !t.picked.is_empty()
         && ui
-            .button(format!("Delete {} selected voxels", t.picked.len()))
+            .button(selected_machine.map_or_else(
+                || format!("Delete {} selected voxels", t.picked.len()),
+                |m| format!("Delete {}", m.kind.name()),
+            ))
             .clicked()
     {
         s.action = Action::Delete;
@@ -867,6 +914,24 @@ fn details(ui: &mut Ui, body: &mut Body, root: &mut Transform, s: &mut Studio, s
             body.world.revision += 1;
         }
     }
+    if let Some(kind) = s.machine {
+        ui.colored_label(ACCENT, format!("Place {}", kind.name()));
+        if !matches!(
+            kind,
+            aether_sandbox::machines::Kind::Gravity | aether_sandbox::machines::Kind::Wheel
+        ) {
+            ui.horizontal(|ui| {
+                for (i, name) in ["+X", "+Z", "−X", "−Z"].into_iter().enumerate() {
+                    ui.selectable_value(&mut s.facing, i, name);
+                }
+            });
+        }
+        ui.label(if kind == aether_sandbox::machines::Kind::Wheel {
+            "Click a side face · Esc cancels"
+        } else {
+            "Click a top face · Esc cancels"
+        });
+    }
     label(ui, "SIMULATION OPTIONS");
     ui.horizontal_wrapped(|ui| {
         let n = &mut t.nodes[id];
@@ -895,6 +960,55 @@ fn details(ui: &mut Ui, body: &mut Body, root: &mut Transform, s: &mut Studio, s
             }
         }
     });
+    if let Some(part) = t.nodes[id].part.as_mut()
+        && !part.voxels.is_empty()
+    {
+        let bus = aether_sandbox::flight::Bus::inspect(&part.voxels.iter().copied().collect());
+        if !bus.devices.is_empty() {
+            label(ui, "AETHER · UNLIMITED");
+            if bus.lift > 0. {
+                ui.label(format!("Lift {:.0} / {:.0} mass", bus.lift, bus.mass));
+            } else {
+                ui.label(format!("Mass {:.0}", bus.mass));
+            }
+            if bus.lift > 0. && bus.lift < bus.mass {
+                ui.colored_label(GOLD, "Insufficient lift");
+            }
+            if bus.station().is_none() {
+                ui.colored_label(GOLD, "No helm or seat");
+            }
+            if !part.dynamic {
+                ui.colored_label(GOLD, "Enable Dynamic to drive");
+            }
+            let state = part.flight.get_or_insert_default();
+            if bus.lift > 0. {
+                ui.checkbox(&mut state.level, "Gravity stabilization");
+            }
+            if bus
+                .devices
+                .iter()
+                .any(|m| m.kind == aether_sandbox::machines::Kind::Propeller)
+            {
+                ui.checkbox(&mut state.brake, "Propeller stabilization");
+            }
+            for m in bus.devices {
+                let face = if m.kind == aether_sandbox::machines::Kind::Gravity {
+                    "+Y"
+                } else {
+                    ["+X", "+Z", "−X", "−Z"][aether_sandbox::machines::FACES
+                        .iter()
+                        .position(|f| *f == m.face)
+                        .unwrap()]
+                };
+                ui.small(format!(
+                    "{}   {}    {:?}",
+                    m.kind.name(),
+                    face,
+                    m.base.to_array()
+                ));
+            }
+        }
+    }
     if t.is_rope(id) {
         for end in 0..2 {
             let rope = t.nodes[id].part.as_ref().unwrap();
@@ -1543,11 +1657,25 @@ pub fn ui(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.menu_button("+  Add", |ui| {
                             for (name, action) in [
+                                ("Flying skiff", Action::Skiff),
                                 ("Voxel group", Action::Group),
                                 ("Entity group", Action::EntityGroup),
                             ] {
                                 if ui.button(name).clicked() {
                                     s.action = action;
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            ui.label("Machinery");
+                            for kind in aether_sandbox::machines::Kind::ALL {
+                                if ui.button(kind.name()).clicked() {
+                                    s.cancel();
+                                    s.select = false;
+                                    s.machine = Some(kind);
+                                    if !sel.editing {
+                                        s.toggle = true;
+                                    }
                                     ui.close();
                                 }
                             }
@@ -1830,6 +1958,41 @@ fn overlay(
         );
     }
     let tree = &body.editor.tree;
+    if let Some(kind) = s.machine
+        && let Some(h) = body.editor.hover
+    {
+        let Some(face) = kind.mount(h.normal, aether_sandbox::machines::FACES[s.facing]) else {
+            return;
+        };
+        let base = h.cell + h.normal;
+        let local = tree.free_grid();
+        let grid = local.as_ref().unwrap_or(&body.world);
+        let frame = tree.local_pose(tree.focus);
+        let cells = kind.footprint(base, face);
+        let valid = cells.iter().all(|(p, _)| !grid.blocks.contains_key(p));
+        let color = if valid {
+            ACCENT
+        } else {
+            egui::Color32::LIGHT_RED
+        };
+        for (p, _) in cells {
+            if let Some(pixel) = project(frame.transform_point(p.as_vec3())) {
+                paint.circle_filled(pixel, 4., color);
+            }
+        }
+        let dir = if kind == aether_sandbox::machines::Kind::Gravity {
+            IVec3::Y
+        } else {
+            face
+        };
+        if let (Some(a), Some(b)) = (
+            project(frame.transform_point(base.as_vec3())),
+            project(frame.transform_point((base + dir * 6).as_vec3())),
+        ) {
+            paint.arrow(a, b - a, egui::Stroke::new(3_f32, color));
+        }
+        return;
+    }
     let mut bounds = tree.bounds();
     if let Some(i) = s.armed
         && let Some(h) = body.editor.hover

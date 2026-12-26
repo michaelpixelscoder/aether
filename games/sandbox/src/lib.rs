@@ -21,9 +21,12 @@ pub fn configure(app: &mut App) {
         Update,
         (
             controls,
+            aether_sandbox::flight::update,
             movement::drive,
             edit,
+            aether_sandbox::flight::scan,
             render::rebuild,
+            render::spin_rotors,
             render::immersion,
             render::moorings,
             indicators,

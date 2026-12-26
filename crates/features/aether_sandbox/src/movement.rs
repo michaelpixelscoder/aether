@@ -4,7 +4,7 @@ use bevy::input::mouse::MouseMotion;
 #[derive(Component, Default, Clone)]
 pub struct Motion {
     // Velocity is in m/s. Eye height and tether endpoints are in grid units.
-    velocity: Vec3,
+    pub(crate) velocity: Vec3,
     flying: bool,
     grounded: bool,
     last_jump: Option<f32>,
@@ -81,6 +81,9 @@ pub fn drive(
     if m.eye == 0. {
         m.eye = STAND;
     }
+    if b.pilot.station.is_some() {
+        return;
+    }
     if !b.active || b.skip {
         m.tether = None;
         return;
@@ -135,8 +138,8 @@ pub fn drive(
     if !held(KeyCode::KeyF) {
         m.tether = None;
     }
-    let crouch = held(KeyCode::ShiftLeft);
-    let run = held(KeyCode::ControlLeft) || held(KeyCode::KeyR);
+    let crouch = held(KeyCode::KeyC);
+    let run = held(KeyCode::ShiftLeft) || held(KeyCode::ShiftRight);
     let height = if crouch && !m.flying { 1.08 * B } else { STAND };
     let raised = tr.translation + Vec3::Y * (height - m.eye);
     if !blocked(raised, height, &bodies) {
@@ -163,7 +166,7 @@ pub fn drive(
     let step = dt / steps as f32;
     for _ in 0..steps {
         if m.flying {
-            m.velocity = (input + Vec3::Y * axis(KeyCode::Space, KeyCode::ShiftLeft))
+            m.velocity = (input + Vec3::Y * axis(KeyCode::Space, KeyCode::KeyC))
                 * if run { 16. } else { 8. };
         } else {
             m.velocity.y = (m.velocity.y - 22. * step).max(if glide { -2.4 } else { -30. });
@@ -204,8 +207,8 @@ pub fn drive(
             if blocked(next, m.eye, &bodies) {
                 if i == 1 && m.velocity.y < 0. {
                     m.grounded = true;
-                    next.y = (next.y - m.eye - 0.5).round() + 0.5 + m.eye;
-                    tr.translation = next;
+                    // A moving deck can be tilted or at fractional grid height.
+                    // Keep the last clear position instead of snapping to world cells.
                 }
                 m.velocity[i] = 0.;
             } else {

@@ -65,6 +65,6 @@ aside a { color: #9adff0; pointer-events: auto; }
   .touch-controls button { min-width: 44px; min-height: 44px; padding: 4px 7px; border: 1px solid #9adff0a8; border-radius: 8px; background: #10171bd9; color: #eaf3f5; font: 600 12px system-ui, sans-serif; touch-action: none; user-select: none; -webkit-user-select: none; }
   .touch-controls button.is-pressed { background: #385e6c; }
   .runner-controls .touch-actions { grid-template-columns: repeat(2, auto); }
-  .inventory-open .touch-pad, .inventory-open .touch-actions button:not([data-key="KeyE"]) { display: none; }
-  .inventory-open .touch-actions { display: flex; margin-left: auto; }
+  [data-inventory="open"] .touch-pad, [data-inventory="open"] .touch-actions button:not([data-key="KeyE"]) { display: none; }
+  [data-inventory="open"] .touch-actions { display: flex; margin-left: auto; }
 }

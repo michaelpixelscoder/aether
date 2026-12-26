@@ -43,7 +43,7 @@ pub(super) fn build() -> (VoxelWorld, super::hierarchy::Tree) {
     t.select(0);
     let mut anvil = Part {
         dynamic: true,
-        pose: Transform::from_xyz(-22., 20., 8.),
+        pose: Transform::from_xyz(-24., 20., 4.),
         ..default()
     };
     anvil.voxels = aether_voxels::harbor::anvil();
@@ -81,7 +81,8 @@ fn generated_ship_groups_own_real_geometry() {
     assert_eq!(sail.tiles[11 * 35 + 24].color, [235, 164, 66]);
     for (&cell, b) in &w.blocks {
         if b.kind == Crystal {
-            assert!(tree.nodes[tree.owner(cell)].name.ends_with("engine"));
+            let name = &tree.nodes[tree.owner(cell)].name;
+            assert!(name.ends_with("engine") || name == "Helm");
         }
     }
 }

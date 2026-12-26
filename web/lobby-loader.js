@@ -25,8 +25,8 @@ function setupTouchControls(game) {
   const actions = touchControls.querySelector(".touch-actions");
   const buttons = game === "runner"
     ? [["Space", "Jump / glide"], ["KeyF", "Swing"]]
-    : [["KeyE", "Inventory"], ["KeyZ", "Remove"], ["KeyX", "Place"], ["KeyC", "Pick"],
-       ["KeyG", "Move object"], ["KeyR", "Run"], ["ShiftLeft", "Crouch / down"],
+    : [["KeyE", "Drive / inventory"], ["KeyZ", "Remove"], ["KeyX", "Place"], ["KeyP", "Pick"],
+       ["KeyG", "Move object"], ["ShiftLeft", "Run"], ["KeyC", "Crouch / down"],
        ["Space", "Jump / up"], ["KeyF", "Swing"]];
   if (game === "runner") {
     pad.innerHTML = '<div><button type="button" data-key="ArrowLeft" aria-label="Steer left">◀</button> <button type="button" data-key="ArrowRight" aria-label="Steer right">▶</button></div>';
@@ -62,7 +62,6 @@ function setupTouchControls(game) {
     if (game === "sandbox") {
       send("keydown", "F13");
       send("keyup", "F13");
-      if (button.dataset.key === "KeyE") touchControls.classList.toggle("inventory-open");
     }
     if (![...held.values()].some(other => other.dataset.key === button.dataset.key)) {
       send("keydown", button.dataset.key);
@@ -75,7 +74,7 @@ function setupTouchControls(game) {
   touchControls.addEventListener("lostpointercapture", event => release(event.pointerId));
   window.addEventListener("blur", () => {
     [...held.keys()].forEach(release);
-    touchControls.classList.remove("inventory-open");
+    delete touchControls.dataset.inventory;
   });
 }
 
@@ -166,7 +165,7 @@ async function selectGame(id, updateUrl) {
     ? "Arrow keys or A/D steer · Space jump and glide · Hold F or E to swing"
     : game.id === "shipwright"
       ? "Tab for Object / Edit mode · Click to select or build · I for island"
-      : game.id === "sandbox" ? "WASD move · Shift crouch · R run · Space jump / hold glide / double fly · F swing · E inventory · G move object" : "WASD move · Space/Shift vertical · Hold left mouse to look";
+      : game.id === "sandbox" ? "WASD move · Shift run · C crouch / descend · Space jump / hold glide / double fly · F swing · E drive / inventory · G move object" : "WASD move · Space/C vertical · Shift speed · Hold left mouse to look";
   canvas.classList.add("is-visible");
   document.body.classList.add("game-active");
   gameHeader.classList.add("is-visible");

@@ -65,7 +65,7 @@ fn move_player(
         if keyboard.pressed(KeyCode::Space) {
             input.y += 1.0;
         }
-        if keyboard.pressed(KeyCode::ShiftLeft) {
+        if keyboard.pressed(KeyCode::KeyC) {
             input.y -= 1.0;
         }
 
@@ -75,6 +75,11 @@ fn move_player(
             let horizontal = right * input.x + forward * input.z;
             transform.translation += (horizontal + Vec3::Y * input.y).normalize_or_zero()
                 * player.speed
+                * if keyboard.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
+                    2.
+                } else {
+                    1.
+                }
                 * time.delta_secs();
             transform.translation.y = transform.translation.y.max(0.25);
         }

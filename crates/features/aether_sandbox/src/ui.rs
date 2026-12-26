@@ -73,6 +73,38 @@ pub fn draw(
         .fill(BG.gamma_multiply(0.96))
         .corner_radius(9.)
         .inner_margin(9);
+    if b.pilot.station.is_some() {
+        egui::Area::new("pilot".into())
+            .anchor(Align2::LEFT_TOP, vec2(16., 16.))
+            .show(ctx, |ui| {
+                panel.show(ui, |ui| {
+                    ui.colored_label(GOLD, "AETHER   /   FLIGHT");
+                    ui.monospace(&b.pilot.telemetry);
+                    if b.pilot.airborne_controls {
+                        ui.label("W/S thrust   A/D turn   Q/R strafe   Shift boost");
+                        ui.label("Space up   C down   X brake   V view   E leave");
+                    } else {
+                        ui.label("W/S drive   A/D steer   Shift boost");
+                        ui.label("X brake   V view   E leave");
+                    }
+                    if b.embedded {
+                        ui.label("Esc to editor");
+                    }
+                });
+            });
+        return Ok(());
+    }
+    if let Some((_, station)) = b.pilot.nearby
+        && !b.inventory
+    {
+        egui::Area::new("board".into())
+            .anchor(Align2::CENTER_CENTER, vec2(0., 42.))
+            .show(ctx, |ui| {
+                panel.show(ui, |ui| {
+                    ui.colored_label(GOLD, format!("E   Drive  ·  {}", station.kind.name()));
+                });
+            });
+    }
     let size = ((screen.width() - 62.) / 9.).clamp(23., 57.);
     egui::Area::new("slots".into())
         .anchor(Align2::CENTER_BOTTOM, vec2(0., -15.))
