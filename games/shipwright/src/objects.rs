@@ -247,12 +247,15 @@ mod tests {
         assert_eq!(bed.cell, IVec3::ZERO);
         assert_eq!(bed.normal, IVec3::Y);
         body.editor.material = BlockKind::Iron;
-        apply_click(&mut body.world, &mut body.editor, bed, false, false, false);
+        apply_click(&mut body.world, &mut body.editor, bed, false, false);
         assert_eq!(body.world.blocks[&IVec3::Y].kind, BlockKind::Iron);
         undo(&mut body.world, &mut body.editor);
         assert_eq!(body.world.blocks[&IVec3::Y].kind, BlockKind::Water);
         assert_eq!(body.editor.tree.owner(IVec3::Y), river);
-        apply_click(&mut body.world, &mut body.editor, bed, false, false, true);
+        // Flow occupies empty authored space, so undo must leave the target empty.
+        body.world.blocks.remove(&IVec3::Y);
+        body.editor.tree.owners.remove(&IVec3::Y);
+        apply_click(&mut body.world, &mut body.editor, bed, false, false);
         undo(&mut body.world, &mut body.editor);
         assert!(!body.world.blocks.contains_key(&IVec3::Y));
     }

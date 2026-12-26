@@ -134,6 +134,7 @@ pub(super) fn transition(
     mut status: ResMut<BlueprintStatus>,
     time: Res<Time>,
 ) {
+    let _time = aether_sandbox::profile::scope("play.transition");
     if session.running {
         return;
     }
@@ -374,13 +375,32 @@ pub(super) fn transition(
 }
 
 // Lend the actual grid to the Sandbox systems until apply hands it back.
-// This keeps newly arrived water cells visible and avoids a second island copy.
+// The island proxy also shares the solver field without copying the terrain.
 // The swap itself is not a gameplay edit.
 pub(super) fn follow(
+    water: Res<water::Water>,
+    mut commands: Commands,
+    selection: Res<Selection>,
     mut bodies: Query<(&mut Body, &Transform), Without<Grid>>,
-    mut proxies: Query<(&Link, &mut Grid, &mut Transform, Option<&mut State>), Without<Body>>,
+    mut proxies: Query<
+        (
+            Entity,
+            &Link,
+            &mut Grid,
+            &mut Transform,
+            Option<&mut State>,
+            Option<&aether_voxels::water::Field>,
+        ),
+        Without<Body>,
+    >,
 ) {
-    for (link, mut grid, mut tr, state) in &mut proxies {
+    for (id, link, mut grid, mut tr, state, field) in &mut proxies {
+        if link.body == selection.island
+            && link.node.is_none()
+            && field.is_none_or(|f| !std::sync::Arc::ptr_eq(&f.0, &water.field.0))
+        {
+            commands.entity(id).insert(water.field.clone());
+        }
         let (mut body, root) = bodies.get_mut(link.body).unwrap();
         *tr.bypass_change_detection() = link.pose(&body, *root);
         // Rope constraints can change velocity after the last flight step.
@@ -405,6 +425,7 @@ pub(super) fn apply(
     mut grids: Query<(Entity, &mut Grid, Ref<Transform>, &Link)>,
     splits: Query<(Entity, &Grid, &Transform, &SplitFrom), Without<Link>>,
 ) {
+    let _time = aether_sandbox::profile::scope("play.writeback");
     if let Some((vehicle, _)) = build.pilot.station
         && let Ok((_, _, _, link)) = grids.get(vehicle)
         && link.node.is_none()
@@ -552,6 +573,8 @@ pub(super) fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
+    include!("harbor_profile.rs");
     fn scene() -> (App, Entity, Entity, Transform) {
         let mut app = App::new();
         app.init_resource::<Session>()

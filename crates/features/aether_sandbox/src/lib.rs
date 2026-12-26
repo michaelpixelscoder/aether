@@ -5,6 +5,7 @@ pub use aether_voxels::machines;
 mod markers;
 pub mod models;
 pub mod movement;
+pub mod profile;
 pub mod ui;
 pub use aether_first_person::FirstPersonPlayer;
 use aether_voxels::{Block, BlockKind, BlockKind::*, surface::GrainAxis};
@@ -180,6 +181,7 @@ pub fn edit(
         (With<Target>, Without<Grid>, Without<FirstPersonPlayer>),
     >,
 ) {
+    let _time = crate::profile::scope("player.edit");
     build.placed = None;
     if build.pilot.station.is_some() {
         *marker.1 = Visibility::Hidden;
@@ -438,6 +440,9 @@ fn inventory_is_the_union_of_both_editor_palettes() {
 }
 
 impl Build {
+    pub fn mode(&self) -> &str {
+        self.mode
+    }
     pub fn enter(&mut self, spawn: Vec3) {
         self.pilot = default();
         self.embedded = true;

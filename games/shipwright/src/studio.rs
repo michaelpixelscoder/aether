@@ -249,6 +249,7 @@ pub fn actions(
     mut status: ResMut<BlueprintStatus>,
     mut debug: ResMut<DebugState>,
 ) {
+    let _time = aether_sandbox::profile::scope("editor.actions");
     let st = &mut *s;
     if st.armed.is_none() && st.action == Action::None {
         st.cloud.poll(&mut st.assets, &mut status);
@@ -661,6 +662,7 @@ pub fn lighting(
         (With<harbor::IslandMesh>, Without<WireframeEntity>),
     >,
 ) {
+    let _time = aether_sandbox::profile::scope("scene.lighting");
     if s.cycle {
         s.hour = (s.hour + time.delta_secs() * 0.4) % 24.;
     }
@@ -1420,7 +1422,49 @@ fn palette(ui: &mut Ui, body: &mut Body, s: &mut Studio, editing: bool) {
         });
 }
 
+pub fn profile_scene(
+    mut history: ResMut<aether_sandbox::profile::History>,
+    selection: Res<Selection>,
+    scenes: Res<harbor::Scenes>,
+    bodies: Query<&Body>,
+    water: Res<water::Water>,
+) {
+    if !history.visible {
+        return;
+    }
+    let mut grids = 0;
+    let mut cells = 0;
+    for id in [
+        Some(selection.ship),
+        scenes.island.then_some(selection.island),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let Ok(body) = bodies.get(id) else { continue };
+        grids += 1;
+        cells += body.world.blocks.len();
+        for part in body
+            .editor
+            .tree
+            .nodes
+            .iter()
+            .filter_map(|n| n.part.as_ref())
+        {
+            grids += usize::from(!part.voxels.is_empty());
+            cells += part.voxels.len();
+        }
+    }
+    history.scene = Some((
+        grids,
+        cells,
+        if scenes.island { water.flows.len() } else { 0 },
+    ));
+}
 pub fn ui(
+    mut history: ResMut<aether_sandbox::profile::History>,
+    water: Res<water::Water>,
+    time: Res<Time>,
     mut play: ResMut<play::Session>,
     immersion: Res<water::underwater::Immersion>,
     mut contexts: EguiContexts,
@@ -1434,6 +1478,7 @@ pub fn ui(
     mut debug: ResMut<DebugState>,
     mut status: ResMut<BlueprintStatus>,
 ) -> Result {
+    let _time = aether_sandbox::profile::scope("ui.editor");
     let ctx = contexts.ctx_mut()?;
     let s = &mut *s;
     let debug = &mut *debug;
@@ -1811,6 +1856,12 @@ pub fn ui(
                             );
                         });
                         ui.menu_button("Shading ", |ui| {
+                            if ui
+                                .selectable_label(history.visible, "CPU profile & currents · F3")
+                                .clicked()
+                            {
+                                history.toggle();
+                            }
                             if ui.button("Reset shading").clicked() {
                                 *debug = default();
                             }
@@ -1897,6 +1948,43 @@ pub fn ui(
     };
     let first = s.pin.and_then(world_pin);
     let hover = s.hover_pin.and_then(world_pin);
+    if history.visible && scenes.island {
+        let (body, pose) = bodies.get(sel.island)?;
+        let painter = ctx
+            .layer_painter(egui::LayerId::background())
+            .with_clip_rect(r);
+        for (&p, &v) in &water.currents {
+            if p.x % 4 != 0 || p.z % 4 != 0 || water.current(p, time.elapsed_secs()) == Vec3::ZERO {
+                continue;
+            }
+            let above = p + IVec3::Y;
+            if v.y < 0. {
+                if p.y % 4 != 0 {
+                    continue;
+                }
+            } else if water.flows.contains_key(&above)
+                || body.world.blocks.get(&above).is_some_and(water::liquid)
+            {
+                continue;
+            }
+            let project = |q| {
+                camera
+                    .0
+                    .world_to_viewport(camera.1, pose.transform_point(q))
+            };
+            let start = p.as_vec3() + Vec3::Y * 0.65;
+            if let (Ok(a), Ok(b)) = (project(start), project(start + v.normalize() * 2.5)) {
+                let origin = pos2(a.x, a.y);
+                if r.contains(origin) {
+                    painter.arrow(
+                        origin,
+                        vec2(b.x - a.x, b.y - a.y),
+                        egui::Stroke::new(1.5_f32, GOLD),
+                    );
+                }
+            }
+        }
+    }
     let (mut body, mut pose) = bodies.get_mut(sel.active)?;
     if let Some(g) = &mut s.gizmo {
         if gizmo::show(g, ctx, r, &camera.0, camera.1, &mut body, &mut pose) == Some(false) {

@@ -2,7 +2,9 @@ use crate::{fittings, harbor};
 use aether_voxels::water::{Layer, Overlay};
 pub(crate) use aether_voxels::water::{Sheet, depth};
 use bevy::prelude::*;
+
 pub(crate) fn spawn(
+    chunk: harbor::Chunk,
     sheet: Sheet,
     commands: &mut Commands,
     parent: Entity,
@@ -12,6 +14,17 @@ pub(crate) fn spawn(
     wireframe: bool,
 ) {
     for (layer, texture, alpha_mode) in sheet.layers(&maps.water) {
+        if !wireframe
+            && layer.spawn_surface(
+                commands,
+                parent,
+                meshes,
+                &texture,
+                (harbor::Scenery, harbor::IslandMesh, chunk),
+            )
+        {
+            continue;
+        }
         let frame = layer.frame(0., Vec3::splat(100.));
         if frame.positions.is_empty() {
             continue;
@@ -23,6 +36,7 @@ pub(crate) fn spawn(
             commands.spawn((
                 harbor::Scenery,
                 harbor::IslandMesh,
+                chunk,
                 ChildOf(parent),
                 crate::WireframeEntity,
                 Mesh3d(wire),
@@ -32,6 +46,7 @@ pub(crate) fn spawn(
         commands.spawn((
             harbor::Scenery,
             harbor::IslandMesh,
+            chunk,
             ChildOf(parent),
             bevy::camera::visibility::NoFrustumCulling,
             Overlay(overlay),

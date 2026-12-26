@@ -1,6 +1,8 @@
 //! Shared sparse water propagation, rigid tiles and waterfall geometry.
+mod gpu;
 use crate::{Block, BlockKind, surface::SurfaceBatch};
 use bevy::prelude::*;
+pub use gpu::{TilePlugin, TileSurface};
 use std::collections::{HashMap, HashSet, VecDeque};
 const FULL: u8 = 10;
 const FALL_LENGTH: u8 = 30;
@@ -38,9 +40,30 @@ fn fall_time(level: u8) -> f32 {
 #[derive(Default, Clone)]
 pub struct Water {
     pub flows: HashMap<IVec3, Flow>,
+    pub sources: Vec<IVec3>,
     pub arrival: HashMap<IVec3, f32>,
+    // Local velocity in metres per second. Sources with no outlet stay still.
+    pub currents: HashMap<IVec3, Vec3>,
 }
+#[derive(Component, Default, Clone, Deref)]
+pub struct Field(pub std::sync::Arc<Water>);
 impl Water {
+    pub fn arrived(&self, p: IVec3, t: f32) -> bool {
+        self.arrival.get(&p).is_some_and(|at| *at <= t)
+    }
+    pub fn current(&self, p: IVec3, t: f32) -> Vec3 {
+        if self.arrival.get(&p).is_some_and(|at| *at > t) {
+            return Vec3::ZERO;
+        }
+        self.currents.get(&p).copied().unwrap_or_default()
+    }
+    pub fn fill(&self, p: IVec3, t: f32) -> f32 {
+        if !self.arrived(p, t) {
+            return 0.;
+        }
+        if falling(self, p) { 1. } else { level(self, p) }
+    }
+
     pub fn solve(
         &mut self,
         blocks: &Grid,
@@ -48,16 +71,32 @@ impl Water {
         inside: impl Fn(IVec3) -> bool,
         now: f32,
     ) {
-        self.flows.clear();
-        let old = std::mem::take(&mut self.arrival);
-        let mut sources: Vec<_> = blocks
+        let sources: Vec<_> = blocks
             .iter()
             .filter_map(|(&p, b)| matches!(b.kind, BlockKind::Water | BlockKind::Foam).then_some(p))
             .collect();
+        self.solve_sources(blocks, owner, inside, now, sources);
+    }
+    /// Reuse a maintained source index when edits are known.
+    pub fn solve_sources(
+        &mut self,
+        blocks: &Grid,
+        owner: impl Fn(IVec3) -> usize,
+        inside: impl Fn(IVec3) -> bool,
+        now: f32,
+        mut sources: Vec<IVec3>,
+    ) {
+        self.flows.clear();
+        let previous = std::mem::take(&mut self.currents);
+        let old = std::mem::take(&mut self.arrival);
         sources.sort_by_key(|p| (p.x, p.y, p.z));
+        sources.dedup();
         let source_set: HashSet<_> = sources.iter().copied().collect();
-        let mut queue: VecDeque<_> = sources
-            .into_iter()
+        self.sources = sources;
+        let mut queue: VecDeque<_> = self
+            .sources
+            .iter()
+            .copied()
             .map(|p| {
                 (
                     p,
@@ -121,10 +160,48 @@ impl Water {
                 }
                 let start = self.arrival.get(&p).copied().unwrap_or(now).max(now);
                 let travel = if can_fall { fall_time(level) } else { 0.12 };
-                let arrival = old.get(&next).copied().unwrap_or(start + travel);
+                let speed = if can_fall {
+                    (crate::BLOCK_METRES / travel).min(9.)
+                } else {
+                    crate::BLOCK_METRES / travel
+                };
+                let velocity = direction.as_vec3() * speed;
+                let arrival = old
+                    .get(&next)
+                    .copied()
+                    .filter(|_| {
+                        previous.get(&next) == Some(&velocity)
+                            && self.arrival.get(&p).is_none_or(|parent| {
+                                parent <= &now || *parent + travel <= old[&next] + 0.001
+                            })
+                    })
+                    .unwrap_or(start + travel);
+                self.currents.insert(next, velocity);
                 self.arrival.insert(next, arrival);
                 self.flows.insert(next, next_flow);
                 queue.push_back((next, next_flow));
+            }
+        }
+        // A level pool has no pressure gradient. Only its exposed lip drains.
+        // Generated cells keep their propagation velocity, including falls.
+        for &p in &self.sources {
+            if source_set.contains(&(p + IVec3::Y)) {
+                continue;
+            }
+            let mut out = Vec3::ZERO;
+            for d in SIDES {
+                let q = p + d;
+                if !blocks.contains_key(&q)
+                    && (source_set.contains(&(q - IVec3::Y))
+                        || self.flows.get(&q).is_some_and(|f| {
+                            !f.falling && f.level < FULL && self.currents[&q].dot(d.as_vec3()) > 0.
+                        }))
+                {
+                    out += d.as_vec3();
+                }
+            }
+            if out != Vec3::ZERO {
+                self.currents.insert(p, out.normalize() * 1.6);
             }
         }
     }
@@ -426,13 +503,14 @@ impl Sheet {
 pub fn depth(grid: &Grid, water: &Water, eye: Vec3, t: f32) -> f32 {
     let mut p = (eye + Vec3::splat(0.5)).floor().as_ivec3();
     // A crest can reach just above its simulation cell.
-    if !grid.contains_key(&p) {
+    if !grid.contains_key(&p) && !water.arrived(p, t) {
         p -= IVec3::Y;
     }
-    if !grid.get(&p).is_some_and(liquid) || falling(water, p) {
+    let active = |p| grid.get(&p).is_some_and(liquid) || water.arrived(p, t);
+    if !active(p) || falling(water, p) {
         return 0.;
     }
-    while grid.get(&(p + IVec3::Y)).is_some_and(liquid) && !falling(water, p + IVec3::Y) {
+    while active(p + IVec3::Y) && !falling(water, p + IVec3::Y) {
         p += IVec3::Y;
     }
     let patch = Patch::new(grid, water, p);
@@ -810,6 +888,9 @@ impl Sheet {
         marker: impl Component + Clone,
     ) {
         for (layer, texture, alpha_mode) in self.layers(maps) {
+            if layer.spawn_surface(commands, parent, meshes, &texture, marker.clone()) {
+                continue;
+            }
             let frame = layer.frame(0., Vec3::splat(100.));
             if frame.positions.is_empty() {
                 continue;
@@ -865,6 +946,7 @@ pub fn update<F: bevy::ecs::query::QueryFilter>(
     if t - *last < 1. / 30. {
         return;
     }
+    let _scope = crate::timing::scope("water.animate");
     let dt = (t - *last).min(0.15);
     *last = t;
     let Ok(camera) = camera.single() else { return };
@@ -941,6 +1023,21 @@ pub fn update<F: bevy::ecs::query::QueryFilter>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_outlet_of_a_level_pool_drains() {
+        let mut grid = Grid::new();
+        for x in 0..5 {
+            grid.insert(IVec3::X * x, BlockKind::Water.into());
+            grid.insert(IVec3::new(x, -1, 0), BlockKind::Stone.into());
+        }
+        let mut w = Water::default();
+        w.solve(&grid, |_| 1, |p| p.z == 0 && p.x >= 0, 0.);
+        for x in 0..4 {
+            assert_eq!(w.current(IVec3::X * x, 1.), Vec3::ZERO);
+        }
+        assert!(w.current(IVec3::X * 4, 1.).x > 0.);
+    }
 
     #[test]
     fn partial_surface_moves_as_rigid_five_centimeter_squares() {

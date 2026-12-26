@@ -56,6 +56,7 @@ fn blocked(
     false
 }
 pub fn drive(
+    waters: Query<(&Grid, &Transform, &aether_voxels::water::Field), Without<FirstPersonPlayer>>,
     time: Res<Time>,
     mut b: ResMut<Build>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -65,6 +66,7 @@ pub fn drive(
     mut player: Single<(&mut Transform, &mut FirstPersonPlayer, &mut Motion)>,
     bodies: Query<(&Grid, &Transform), Without<FirstPersonPlayer>>,
 ) {
+    let _time = crate::profile::scope("player.move");
     let mouse_delta = motion.read().map(|m| m.delta).sum::<Vec2>();
     let touch_moved = touch_events.read().fold(false, |moved, event| {
         moved || event.phase == bevy::input::touch::TouchPhase::Moved
@@ -138,7 +140,24 @@ pub fn drive(
     if !held(KeyCode::KeyF) {
         m.tether = None;
     }
-    let crouch = held(KeyCode::KeyC);
+    let mut current = Vec3::ZERO;
+    let mut wet = 0;
+    for (grid, pose, water) in &waters {
+        let inv = pose.compute_affine().inverse();
+        for f in [0.1, 0.5, 0.9] {
+            let q = inv.transform_point3(tr.translation - Vec3::Y * m.eye * f);
+            let p = q.round().as_ivec3();
+            if grid.cells.get(&p).is_some_and(aether_voxels::water::liquid)
+                || water.fill(p, now) > q.y - p.y as f32 + 0.5
+            {
+                wet += 1;
+                current += pose.rotation * water.current(p, now);
+            }
+        }
+    }
+    let swimming = wet >= 2 && !m.flying && m.tether.is_none();
+    current /= 3.;
+    let crouch = held(KeyCode::KeyC) && !swimming;
     let run = held(KeyCode::ShiftLeft) || held(KeyCode::ShiftRight);
     let height = if crouch && !m.flying { 1.08 * B } else { STAND };
     let raised = tr.translation + Vec3::Y * (height - m.eye);
@@ -148,7 +167,9 @@ pub fn drive(
     }
     let glide =
         held(KeyCode::Space) && m.velocity.y < 0. && !m.grounded && !m.flying && m.tether.is_none();
-    b.mode = if m.tether.is_some() {
+    b.mode = if swimming {
+        "Swim"
+    } else if m.tether.is_some() {
         "Swing"
     } else if m.flying {
         "Fly"
@@ -162,10 +183,20 @@ pub fn drive(
         "Walk"
     };
     let dt = time.delta_secs().min(0.12);
-    let steps = (dt * 120. * B).ceil().max(1.) as usize;
+    // Resolve at 120 Hz, subdividing faster motion to stay below half a cell.
+    let speed_bound = if m.flying {
+        16.
+    } else {
+        (m.velocity.length() + 32. * dt).max(8.).min(32.)
+    };
+    let steps = (dt * (speed_bound * B * 2.).max(120.)).ceil().max(1.) as usize;
     let step = dt / steps as f32;
     for _ in 0..steps {
-        if m.flying {
+        if swimming {
+            let swim = input + Vec3::Y * axis(KeyCode::Space, KeyCode::KeyC);
+            let goal = swim.normalize_or_zero() * if run { 4. } else { 2.3 } + current;
+            m.velocity += (goal - m.velocity) * (6. * step).min(1.);
+        } else if m.flying {
             m.velocity = (input + Vec3::Y * axis(KeyCode::Space, KeyCode::KeyC))
                 * if run { 16. } else { 8. };
         } else {
@@ -195,20 +226,34 @@ pub fn drive(
                     input
                 };
                 let horizontal = m.velocity * Vec3::new(1., 0., 1.);
-                m.velocity += (target * speed - horizontal)
+                m.velocity += (target * speed + current - horizontal)
                     * (step * if m.grounded { 24. } else { 5. }).min(1.);
             }
         }
         m.grounded = false;
         m.velocity = m.velocity.clamp_length_max(32.);
         for i in [0, 2, 1] {
+            if m.velocity[i] == 0. {
+                continue;
+            }
             let mut next = tr.translation;
             next[i] += m.velocity[i] * step * B;
             if blocked(next, m.eye, &bodies) {
                 if i == 1 && m.velocity.y < 0. {
                     m.grounded = true;
-                    // A moving deck can be tilted or at fractional grid height.
-                    // Keep the last clear position instead of snapping to world cells.
+                    // Refine the contact even for a fractional, tilted deck.
+                    let mut lo = next.y;
+                    while tr.translation.y - lo > 0.0005 {
+                        let mid = 0.5 * (tr.translation.y + lo);
+                        if mid == lo || mid == tr.translation.y {
+                            break;
+                        }
+                        if blocked(next.with_y(mid), m.eye, &bodies) {
+                            lo = mid;
+                        } else {
+                            tr.translation.y = mid;
+                        }
+                    }
                 }
                 m.velocity[i] = 0.;
             } else {
@@ -322,4 +367,48 @@ fn standing_jumping_and_gliding_land_on_the_same_floor() {
     assert!(
         (app.world().get::<Transform>(id).unwrap().translation.y - (0.5 + STAND)).abs() < 0.001
     );
+}
+
+#[test]
+fn swimmer_drifts_with_rotated_water_grid() {
+    use bevy::input::touch::{TouchInput, Touches};
+    let mut app = App::new();
+    let mut time = Time::<()>::default();
+    time.advance_by(std::time::Duration::from_secs_f32(0.05));
+    app.insert_resource(time)
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<Touches>()
+        .insert_resource(Build {
+            active: true,
+            ..default()
+        })
+        .add_message::<MouseMotion>()
+        .add_message::<TouchInput>()
+        .add_systems(Update, drive);
+    let mut water = aether_voxels::water::Water::default();
+    let mut cells = grid::Cells::default();
+    for y in -8..=0 {
+        let p = IVec3::Y * y;
+        cells.insert(p, BlockKind::Water.into());
+        water.currents.insert(p, Vec3::X);
+    }
+    app.world_mut().spawn((
+        Grid {
+            cells,
+            source: IVec3::ZERO,
+        },
+        Transform::from_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)),
+        aether_voxels::water::Field(water.into()),
+    ));
+    let player = app
+        .world_mut()
+        .spawn((
+            Transform::default(),
+            FirstPersonPlayer::default(),
+            Motion::default(),
+        ))
+        .id();
+    app.update();
+    assert_eq!(app.world().resource::<Build>().mode(), "Swim");
+    assert!(app.world().get::<Transform>(player).unwrap().translation.z < 0.);
 }

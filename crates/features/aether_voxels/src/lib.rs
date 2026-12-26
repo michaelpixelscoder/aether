@@ -931,6 +931,7 @@ pub fn trace_filtered(
 }
 
 pub mod harbor;
+pub mod timing;
 pub mod water;
 
 pub mod immersion;

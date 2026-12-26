@@ -13,7 +13,9 @@ pub fn configure(app: &mut App) {
         title: "Aether Isles — Skyforge",
     })
     .add_plugins((EguiPlugin::default(), WindPlugin))
+    .add_plugins(aether_voxels::water::TilePlugin)
     .init_resource::<Build>()
+    .add_plugins(aether_sandbox::profile::Diagnostics)
     .init_resource::<aether_voxels::immersion::Immersion>()
     .add_systems(Update, aether_voxels::water::animate.after(render::rebuild))
     .add_systems(Startup, setup)
@@ -27,6 +29,7 @@ pub fn configure(app: &mut App) {
             aether_sandbox::flight::scan,
             render::rebuild,
             render::spin_rotors,
+            render::bob,
             render::immersion,
             render::moorings,
             indicators,

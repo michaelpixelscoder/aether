@@ -108,9 +108,28 @@ pub fn setup(
         }),
     });
 }
-#[derive(Component, Default)]
-pub struct FlowState(water::Water);
 use aether_sandbox::flight::{Bus, Rotor, State};
+use water::Field as FlowState;
+// Keep presentation offsets out of the grid transform and physics queries.
+pub fn bob(
+    time: Res<Time>,
+    states: Query<&State>,
+    mut layers: Query<(Entity, &ChildOf, &mut Transform), With<Layer>>,
+    mut bases: Local<std::collections::HashMap<Entity, Vec3>>,
+) {
+    bases.retain(|id, _| layers.contains(*id));
+    for (id, parent, mut tr) in &mut layers {
+        let Ok(state) = states.get(parent.parent()) else {
+            continue;
+        };
+        let base = *bases.entry(id).or_insert(tr.translation);
+        let offset = state.bob(time.elapsed_secs(), parent.parent().index_u32() as f32);
+        if tr.translation != base + offset {
+            tr.translation = base + offset;
+        }
+    }
+}
+
 pub fn spin_rotors(states: Query<&State>, mut rotors: Query<(&ChildOf, &Rotor, &mut Transform)>) {
     for (parent, rotor, mut tr) in &mut rotors {
         if let Ok(state) = states.get(parent.parent()) {
@@ -137,6 +156,7 @@ pub fn rebuild(
     palette: Res<Palette>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
+    let _time = aether_sandbox::profile::scope("mesh.sandbox");
     let p = &*palette;
     for (id, g, ship, bus, state) in &mut grids {
         for (child, parent) in &old {
@@ -147,8 +167,12 @@ pub fn rebuild(
         if g.cells.values().any(water::liquid) {
             let mut initial = FlowState::default();
             let mut state = state;
-            let flow = &mut state.as_deref_mut().unwrap_or(&mut initial).0;
-            flow.solve(&g.cells, |_| 1, |_| true, time.elapsed_secs());
+            let flow =
+                std::sync::Arc::make_mut(&mut state.as_deref_mut().unwrap_or(&mut initial).0);
+            {
+                let _scope = aether_sandbox::profile::scope("water.solve");
+                flow.solve(&g.cells, |_| 1, |_| true, time.elapsed_secs());
+            }
             water::Sheet::from_grid(&g.cells, flow).spawn(
                 &mut cmd,
                 id,
@@ -301,16 +325,20 @@ fn every_inventory_item_has_a_textured_mesh_after_merging() {
     for (kind, id) in grids {
         let mut textured = false;
         for child in world.get::<Children>(id).into_iter().flatten() {
-            let handle = world
-                .get::<MeshMaterial3d<StandardMaterial>>(*child)
-                .unwrap();
-            if materials
-                .get(&handle.0)
-                .unwrap()
-                .base_color_texture
-                .is_none()
-            {
-                continue;
+            if let Some(surface) = world.get::<water::TileSurface>(*child) {
+                assert!(world.resource::<Assets<Image>>().contains(&surface.0));
+            } else {
+                let handle = world
+                    .get::<MeshMaterial3d<StandardMaterial>>(*child)
+                    .unwrap();
+                if materials
+                    .get(&handle.0)
+                    .unwrap()
+                    .base_color_texture
+                    .is_none()
+                {
+                    continue;
+                }
             }
             let mesh = meshes.get(&world.get::<Mesh3d>(*child).unwrap().0).unwrap();
             let Some(bevy::mesh::VertexAttributeValues::Float32x2(uvs)) =

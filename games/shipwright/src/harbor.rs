@@ -79,6 +79,7 @@ pub(super) fn switch_scene(
 }
 
 pub(super) fn body() -> Body {
+    let _time = aether_sandbox::profile::scope("scene.generate");
     let (world, layout) = island();
     use aether_sandbox::machines::*;
     let mut tree = super::hierarchy::Tree::from(layout);
@@ -244,6 +245,7 @@ struct Layers {
     plaster: SurfaceBatch,
     flowers: SurfaceBatch,
     fringe: SurfaceBatch,
+    #[cfg(test)]
     liquid: super::water::render::Sheet,
     lights: SurfaceBatch,
     frames: SurfaceBatch,
@@ -251,7 +253,15 @@ struct Layers {
     leaves: SurfaceBatch,
 }
 trait IslandRender {
+    fn bake(
+        &self,
+        world: &VoxelWorld,
+        debug: DebugState,
+        caps: &super::terrain::Caps,
+        indices: impl Iterator<Item = usize>,
+    ) -> Layers;
     fn from_world(world: &VoxelWorld) -> Self;
+    #[cfg(test)]
     fn mesh(&self, world: &VoxelWorld, debug: DebugState, water: &super::water::Water) -> Layers;
 }
 impl IslandRender for Island {
@@ -266,22 +276,31 @@ impl IslandRender for Island {
         }
         map
     }
+    #[cfg(test)]
     fn mesh(&self, world: &VoxelWorld, debug: DebugState, water: &super::water::Water) -> Layers {
-        let mut layers = Layers::default();
-        if !debug.topology {
-            for p in water.pending_cells() {
-                layers.liquid.cell(&world.blocks, water, p);
-            }
-        }
-        let frames = &mut layers.frames;
         let caps = super::terrain::Caps::new(&world.blocks);
-        for (index, &k) in self.cells.iter().enumerate() {
+        let mut layers = self.bake(world, debug, &caps, 0..self.cells.len());
+        if !debug.topology {
+            layers.liquid = super::water::render::Sheet::from_grid(&world.blocks, water);
+        }
+        layers
+    }
+    fn bake(
+        &self,
+        world: &VoxelWorld,
+        debug: DebugState,
+        caps: &super::terrain::Caps,
+        indices: impl Iterator<Item = usize>,
+    ) -> Layers {
+        let mut layers = Layers::default();
+        let frames = &mut layers.frames;
+        for index in indices {
+            let k = self.cells[index];
             if k == Air || (k == Plank && !debug.topology) {
                 continue;
             }
             let p = position(index);
             if matches!(k, Water | Foam) && !debug.topology {
-                layers.liquid.cell(&world.blocks, water, p);
                 continue;
             }
             // Cool the exposed underside as the cliff recedes below the rim.
@@ -471,12 +490,66 @@ fn moorings(
 #[derive(Component)]
 pub(super) struct IslandMesh;
 
+// Columns span the island height so depth, tree cover and falls never need
+// vertical seam stitching. Horizontal samples always use the full dense cache.
+const WIDTH: i32 = 32;
+#[derive(Component, Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Chunk {
+    Terrain(IVec2),
+    Liquid(IVec2),
+    Details,
+}
+fn column(p: IVec3) -> IVec2 {
+    (p - MIN).xz().div_euclid(IVec2::splat(WIDTH))
+}
+fn indices(c: IVec2) -> impl Iterator<Item = usize> {
+    let a = c * WIDTH;
+    let b = (a + WIDTH).min(SIZE.xz());
+    (0..SIZE.y).flat_map(move |y| {
+        (a.y..b.y).flat_map(move |z| {
+            let row = SIZE.x * (z + SIZE.z * y);
+            (row + a.x) as usize..(row + b.x) as usize
+        })
+    })
+}
+type Dirty = std::collections::HashSet<Chunk>;
+fn invalidate(set: &mut Dirty, p: IVec3, terrain: bool) {
+    // Surface corners read a neighboring patch and two more upstream cells.
+    // Solid occluders cast two 28-step rays towards +X and +Z.
+    let (lo, hi) = if terrain {
+        (IVec3::new(26, 0, 15), 1)
+    } else {
+        (IVec3::splat(3), 3)
+    };
+    let a = column((p - lo).max(MIN));
+    let b = column((p + IVec3::splat(hi)).min(MIN + SIZE - IVec3::ONE));
+    for x in a.x..=b.x {
+        for z in a.y..=b.y {
+            let c = IVec2::new(x, z);
+            set.insert(if terrain {
+                Chunk::Terrain(c)
+            } else {
+                Chunk::Liquid(c)
+            });
+        }
+    }
+}
+#[derive(Default)]
+pub(super) struct Cache {
+    grid: Option<Island>,
+    caps: super::terrain::Caps,
+    trunks: aether_sandbox::grid::Cells,
+    details: aether_sandbox::grid::Cells,
+    modeled: std::collections::HashSet<IVec3>,
+    flows: std::collections::HashMap<IVec3, (aether_voxels::water::Flow, f32)>,
+}
 pub(super) fn load(
     mut commands: Commands,
     scenes: Res<Scenes>,
     selection: Res<Selection>,
     mut bodies: Query<(&mut Body, &Transform)>,
-    previous: Query<Entity, With<IslandMesh>>,
+    previous: Query<(Entity, &Chunk), With<IslandMesh>>,
+    mut cache: Local<Cache>,
     debug: Res<DebugState>,
     water: Res<super::water::Water>,
     mut revision: Local<Option<(u64, u64, bool, bool, bool)>>,
@@ -557,167 +630,353 @@ pub(super) fn load(
     {
         return;
     }
-    for id in &previous {
-        commands.entity(id).despawn();
+    let cache = &mut *cache;
+    let edits = island_body.editor.tree.edits.as_ref().filter(|(rev, _)| {
+        *rev == island.revision
+            && cache.grid.is_some()
+            && old.is_some_and(|(_, i, a, b, c)| {
+                i + 1 == *rev && (a, b, c) == (current.2, current.3, current.4)
+            })
+    });
+    let _scope = aether_sandbox::profile::scope(if edits.is_some() {
+        "mesh.chunks"
+    } else {
+        "mesh.island"
+    });
+    let detail = |b: &aether_voxels::Block| {
+        matches!(b.kind, BlockKind::WoodenPlank | BlockKind::Lantern) || !PALETTE.contains(&b.kind)
+    };
+    let adjacent = |p: IVec3| {
+        (-1..=1).flat_map(move |x| {
+            (-1..=1).flat_map(move |y| (-1..=1).map(move |z| p + IVec3::new(x, y, z)))
+        })
+    };
+    let mut dirty = Dirty::new();
+    if let Some((_, changes)) = edits {
+        let mut trunks = false;
+        for change in changes {
+            let p = change.pos;
+            let block = island.blocks.get(&p);
+            let k = block
+                .and_then(|b| PALETTE.iter().position(|&kind| kind == b.kind))
+                .map_or(Air, |i| CELLS[i]);
+            cache.grid.as_mut().unwrap().put(p.x, p.y, p.z, k);
+            if adjacent(p).any(|q| {
+                island
+                    .blocks
+                    .get(&q)
+                    .is_some_and(|b| b.kind == BlockKind::WoodenPlank)
+            }) {
+                dirty.insert(Chunk::Details);
+            }
+            cache.details.remove(&p);
+            cache.trunks.remove(&p);
+            if let Some(&b) = block {
+                if detail(&b) {
+                    cache.details.insert(p, b);
+                }
+                if b.kind == BlockKind::Trunk {
+                    cache.trunks.insert(p, b);
+                }
+            }
+            if adjacent(p).any(|q| {
+                water.flows.contains_key(&q)
+                    || island.blocks.get(&q).is_some_and(super::water::liquid)
+            }) || [change.before, change.after]
+                .into_iter()
+                .flatten()
+                .any(|(b, _)| super::water::liquid(&b))
+            {
+                invalidate(&mut dirty, p, false);
+            }
+            for (b, _) in [change.before, change.after].into_iter().flatten() {
+                if debug.topology || !super::water::liquid(&b) {
+                    invalidate(&mut dirty, p, true);
+                }
+                if detail(&b) {
+                    dirty.insert(Chunk::Details);
+                }
+                trunks |= b.kind == BlockKind::Trunk;
+            }
+        }
+        if trunks {
+            cache.caps = super::terrain::Caps::new(&cache.trunks);
+            // End grain may span arbitrarily many connected trunk cells.
+            for (&p, b) in &cache.trunks {
+                if b.kind == BlockKind::Trunk {
+                    dirty.insert(Chunk::Terrain(column(p)));
+                }
+            }
+        }
+    } else {
+        cache.grid = Some(Island::from_world(island));
+        cache.details.clear();
+        cache.trunks.clear();
+        for (&p, &b) in &island.blocks {
+            if detail(&b) {
+                cache.details.insert(p, b);
+            }
+            if b.kind == BlockKind::Trunk {
+                cache.trunks.insert(p, b);
+            }
+        }
+        cache.caps = super::terrain::Caps::new(&cache.trunks);
+        dirty.insert(Chunk::Details);
+        let last = column(MIN + SIZE - IVec3::ONE);
+        for x in 0..=last.x {
+            for z in 0..=last.y {
+                dirty.insert(Chunk::Terrain(IVec2::new(x, z)));
+            }
+        }
     }
-    // Keep terrain baking separate from installed machine models and imported materials.
-    let mut terrain;
-    let island = if island.blocks.values().any(|b| !PALETTE.contains(&b.kind)) {
-        terrain = island.clone();
-        let devices = aether_sandbox::machines::detect(&terrain.blocks);
-        let parent = commands
-            .spawn((
-                Scenery,
-                IslandMesh,
-                ChildOf(selection.island),
-                Visibility::Inherited,
-                Transform::IDENTITY,
-            ))
-            .id();
-        aether_sandbox::models::spawn(
-            &mut commands,
-            parent,
-            &mut terrain.blocks,
-            &devices,
-            &mut meshes,
-            &mut materials,
-        );
-        let other = terrain
-            .blocks
-            .extract_if(|_, b| !PALETTE.contains(&b.kind))
-            .collect();
-        super::spawn_blocks(
-            &mut commands,
-            parent,
-            &other,
-            *debug,
-            &mut meshes,
-            &mut materials,
-            &assets,
-            &maps,
-        );
-        &terrain
-    } else {
-        island
-    };
-    let layers = Island::from_world(island).mesh(island, *debug, &water);
-    use aether_voxels::wind::Bend;
-    super::water::render::spawn(
-        layers.liquid,
-        &mut commands,
-        selection.island,
-        &mut meshes,
-        &mut materials,
-        &maps,
-        debug.wireframe,
-    );
-    let sprays = Bend::tips(&layers.sprays, 0.28);
-    let leaves = Bend::canopy(&layers.leaves, 0.13);
-    let boards = if debug.topology {
-        default()
-    } else {
-        super::board_surfaces(&island.blocks, BlockKind::WoodenPlank, super::WOOD)
-    };
-    let tinted = |d| StandardMaterial {
-        base_color_texture: Some(maps.get(d)),
-        unlit: true,
-        ..default()
-    };
-    let wood = |path: &str| StandardMaterial {
-        base_color_texture: Some(super::load_clamped_texture(&assets, path.into(), true)),
-        perceptual_roughness: 0.72,
-        ..default()
-    };
-    let atlas = StandardMaterial {
-        base_color_texture: Some(super::load_clamped_texture(
-            &assets,
-            "voxel_materials/terrain/textures/base_color.png".into(),
-            true,
-        )),
-        unlit: true,
-        ..default()
-    };
-    for (batch, breeze, mut material) in [
-        (
-            boards.grain,
-            None,
-            wood("voxel_materials/wooden_plank/textures/walnut/base_color.png"),
-        ),
-        (
-            boards.cuts,
-            None,
-            wood("voxel_materials/wooden_plank/textures/end_grain.png"),
-        ),
-        (boards.borders, None, super::border_material()),
-        (
-            boards.pins,
-            None,
-            StandardMaterial {
-                base_color_texture: Some(maps.get(Detail::Brass)),
-                ..super::brass_material()
-            },
-        ),
-        (layers.atlas, None, atlas.clone()),
-        (layers.plaster, None, tinted(Detail::Plaster)),
-        (layers.fringe, None, tinted(Detail::Foliage)),
-        (layers.flowers, None, tinted(Detail::Flower)),
-        (
-            layers.frames,
-            None,
-            StandardMaterial {
-                base_color_texture: Some(maps.get(Detail::Brass)),
-                ..default()
-            },
-        ),
-        (
-            layers.sprays,
-            Some(sprays),
-            StandardMaterial {
-                base_color_texture: Some(maps.get(Detail::Foliage)),
-                unlit: true,
-                cull_mode: None,
-                ..default()
-            },
-        ),
-        (
-            layers.lights,
-            None,
-            StandardMaterial {
-                base_color_texture: Some(maps.get(Detail::Lantern)),
-                emissive_texture: Some(maps.get(Detail::Lantern)),
-                emissive: LinearRgba::new(1.3, 0.39, 0.03, 1.),
-                ..default()
-            },
-        ),
-        (layers.leaves, Some(leaves), atlas),
-    ] {
-        if batch.positions.is_empty() {
+    let mut devices = vec![];
+    if dirty.contains(&Chunk::Details) {
+        devices = aether_sandbox::machines::detect(&cache.details);
+        let modeled = devices
+            .iter()
+            .flat_map(|m| m.cells())
+            .collect::<std::collections::HashSet<_>>();
+        let old = std::mem::replace(&mut cache.modeled, modeled);
+        for &p in old.union(&cache.modeled) {
+            let k = if cache.modeled.contains(&p) {
+                Air
+            } else {
+                island
+                    .blocks
+                    .get(&p)
+                    .and_then(|b| PALETTE.iter().position(|&k| k == b.kind))
+                    .map_or(Air, |i| CELLS[i])
+            };
+            cache.grid.as_mut().unwrap().put(p.x, p.y, p.z, k);
+            if old.contains(&p) != cache.modeled.contains(&p) {
+                invalidate(&mut dirty, p, true);
+            }
+        }
+    }
+    // A blocked stream may change far downstream. Compare solver output, not
+    // just the brush footprint, including removed cells and new arrival times.
+    let flows: std::collections::HashMap<_, _> = water
+        .flows
+        .iter()
+        .map(|(&p, &f)| (p, (f, water.arrival[&p])))
+        .collect();
+    if edits.is_some() {
+        for &p in flows.keys().chain(cache.flows.keys()) {
+            if flows.get(&p) != cache.flows.get(&p) {
+                invalidate(&mut dirty, p, false);
+            }
+        }
+    }
+    cache.flows = flows;
+    for (id, chunk) in &previous {
+        if edits.is_none() || dirty.contains(chunk) {
+            commands.entity(id).despawn();
+        }
+    }
+    if !debug.topology {
+        let _water = aether_sandbox::profile::scope("mesh.water");
+        let mut sheets = std::collections::HashMap::<_, super::water::render::Sheet>::new();
+        for &p in water.sources.iter().chain(water.flows.keys()) {
+            let chunk = Chunk::Liquid(column(p));
+            if edits.is_none() || dirty.contains(&chunk) {
+                sheets
+                    .entry(chunk)
+                    .or_default()
+                    .cell(&island.blocks, &water, p);
+            }
+        }
+        for (chunk, sheet) in sheets {
+            super::water::render::spawn(
+                chunk,
+                sheet,
+                &mut commands,
+                selection.island,
+                &mut meshes,
+                &mut materials,
+                &maps,
+                debug.wireframe,
+            );
+        }
+    }
+    for chunk in dirty {
+        if matches!(chunk, Chunk::Liquid(_)) {
             continue;
         }
-        if debug.topology {
-            material.base_color_texture = None;
-            material.emissive_texture = None;
-            material.unlit = true;
-        }
-        if debug.wireframe {
-            commands.spawn((
+        let (layers, boards) = if let Chunk::Terrain(c) = chunk {
+            let _scope = aether_sandbox::profile::scope("mesh.terrain");
+            (
+                cache
+                    .grid
+                    .as_ref()
+                    .unwrap()
+                    .bake(island, *debug, &cache.caps, indices(c)),
+                default(),
+            )
+        } else {
+            // Keep terrain baking separate from installed machine models and imported materials.
+            let mut details = cache.details.clone();
+            if details.values().any(|b| !PALETTE.contains(&b.kind)) {
+                let parent = commands
+                    .spawn((
+                        Scenery,
+                        IslandMesh,
+                        Chunk::Details,
+                        ChildOf(selection.island),
+                        Visibility::Inherited,
+                        Transform::IDENTITY,
+                    ))
+                    .id();
+                aether_sandbox::models::spawn(
+                    &mut commands,
+                    parent,
+                    &mut details,
+                    &devices,
+                    &mut meshes,
+                    &mut materials,
+                );
+                let other = details
+                    .extract_if(|_, b| !PALETTE.contains(&b.kind))
+                    .collect();
+                super::spawn_blocks(
+                    &mut commands,
+                    parent,
+                    &other,
+                    *debug,
+                    &mut meshes,
+                    &mut materials,
+                    &assets,
+                    &maps,
+                );
+            }
+            // Board edges depend on their solid neighbors even across columns.
+            for (&p, b) in &cache.details {
+                if b.kind != BlockKind::WoodenPlank {
+                    continue;
+                }
+                for q in adjacent(p) {
+                    if let Some(&neighbor) = island.blocks.get(&q)
+                        && PALETTE.contains(&neighbor.kind)
+                        && !cache.modeled.contains(&q)
+                    {
+                        details.insert(q, neighbor);
+                    }
+                }
+            }
+            (
+                Layers::default(),
+                if debug.topology {
+                    default()
+                } else {
+                    super::board_surfaces(&details, BlockKind::WoodenPlank, super::WOOD)
+                },
+            )
+        };
+        use aether_voxels::wind::Bend;
+        let sprays = Bend::tips(&layers.sprays, 0.28);
+        let leaves = Bend::canopy(&layers.leaves, 0.13);
+        let tinted = |d| StandardMaterial {
+            base_color_texture: Some(maps.get(d)),
+            unlit: true,
+            ..default()
+        };
+        let wood = |path: &str| StandardMaterial {
+            base_color_texture: Some(super::load_clamped_texture(&assets, path.into(), true)),
+            perceptual_roughness: 0.72,
+            ..default()
+        };
+        let atlas = StandardMaterial {
+            base_color_texture: Some(super::load_clamped_texture(
+                &assets,
+                "voxel_materials/terrain/textures/base_color.png".into(),
+                true,
+            )),
+            unlit: true,
+            ..default()
+        };
+        for (batch, breeze, mut material) in [
+            (
+                boards.grain,
+                None,
+                wood("voxel_materials/wooden_plank/textures/walnut/base_color.png"),
+            ),
+            (
+                boards.cuts,
+                None,
+                wood("voxel_materials/wooden_plank/textures/end_grain.png"),
+            ),
+            (boards.borders, None, super::border_material()),
+            (
+                boards.pins,
+                None,
+                StandardMaterial {
+                    base_color_texture: Some(maps.get(Detail::Brass)),
+                    ..super::brass_material()
+                },
+            ),
+            (layers.atlas, None, atlas.clone()),
+            (layers.plaster, None, tinted(Detail::Plaster)),
+            (layers.fringe, None, tinted(Detail::Foliage)),
+            (layers.flowers, None, tinted(Detail::Flower)),
+            (
+                layers.frames,
+                None,
+                StandardMaterial {
+                    base_color_texture: Some(maps.get(Detail::Brass)),
+                    ..default()
+                },
+            ),
+            (
+                layers.sprays,
+                Some(sprays),
+                StandardMaterial {
+                    base_color_texture: Some(maps.get(Detail::Foliage)),
+                    unlit: true,
+                    cull_mode: None,
+                    ..default()
+                },
+            ),
+            (
+                layers.lights,
+                None,
+                StandardMaterial {
+                    base_color_texture: Some(maps.get(Detail::Lantern)),
+                    emissive_texture: Some(maps.get(Detail::Lantern)),
+                    emissive: LinearRgba::new(1.3, 0.39, 0.03, 1.),
+                    ..default()
+                },
+            ),
+            (layers.leaves, Some(leaves), atlas),
+        ] {
+            if batch.positions.is_empty() {
+                continue;
+            }
+            if debug.topology {
+                material.base_color_texture = None;
+                material.emissive_texture = None;
+                material.unlit = true;
+            }
+            if debug.wireframe {
+                commands.spawn((
+                    Scenery,
+                    IslandMesh,
+                    chunk,
+                    Mesh3d(meshes.add(super::wire(&batch))),
+                    MeshMaterial3d(materials.add(super::wire_material())),
+                    ChildOf(selection.island),
+                    super::WireframeEntity,
+                ));
+            }
+            let mut entity = commands.spawn((
                 Scenery,
+                Mesh3d(meshes.add(batch.into_mesh())),
+                MeshMaterial3d(materials.add(material)),
                 IslandMesh,
-                Mesh3d(meshes.add(super::wire(&batch))),
-                MeshMaterial3d(materials.add(super::wire_material())),
+                chunk,
                 ChildOf(selection.island),
-                super::WireframeEntity,
             ));
-        }
-        let mut entity = commands.spawn((
-            Scenery,
-            Mesh3d(meshes.add(batch.into_mesh())),
-            MeshMaterial3d(materials.add(material)),
-            IslandMesh,
-            ChildOf(selection.island),
-        ));
-        if let Some(b) = breeze {
-            entity.insert(b);
+            if let Some(b) = breeze {
+                entity.insert(b);
+            }
         }
     }
 }
@@ -725,6 +984,29 @@ pub(super) fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dirty_columns_cover_seams_and_baked_shadows() {
+        let p = MIN + IVec3::new(64, 130, 64);
+        let mut dirty = Dirty::new();
+        invalidate(&mut dirty, p, true);
+        for d in [
+            IVec3::ZERO,
+            IVec3::NEG_X,
+            IVec3::NEG_Z,
+            IVec3::new(-26, -28, -15),
+        ] {
+            assert!(dirty.contains(&Chunk::Terrain(column(p + d))));
+        }
+        assert_eq!(dirty.len(), 4);
+        invalidate(&mut dirty, p, false);
+        assert!(dirty.contains(&Chunk::Liquid(column(p - IVec3::X * 3))));
+        assert!(!dirty.contains(&Chunk::Liquid(column(p + IVec3::X * 64))));
+        let edge = column(MIN + SIZE - IVec3::ONE);
+        assert!(
+            indices(edge)
+                .all(|i| i < SIZE.element_product() as usize && column(position(i)) == edge)
+        );
+    }
     #[test]
     fn isolated_harbor_stone_samples_the_rock_tile_on_every_face() {
         let world = VoxelWorld::single(IVec3::ZERO, BlockKind::Stone.into());

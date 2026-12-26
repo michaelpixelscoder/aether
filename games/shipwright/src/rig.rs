@@ -93,7 +93,8 @@ struct Grid<'a> {
 }
 impl Grid<'_> {
     fn occupied(&self, p: IVec3) -> bool {
-        self.world.blocks.contains_key(&p) && self.solid[self.owners.get(&p).copied().unwrap_or(1)]
+        self.world.blocks.get(&p).is_some_and(|b| !water::liquid(b))
+            && self.solid[self.owners.get(&p).copied().unwrap_or(1)]
     }
     fn resolve(&self, p: Vec3, radius: f32) -> Vec3 {
         let mut adjusted = p;
@@ -669,6 +670,50 @@ pub(super) struct RigidMesh {
 
 use aether_sandbox::flight::Rotor;
 
+pub(super) fn bob(
+    sim: Res<Simulation>,
+    bodies: Query<&Body>,
+    mut meshes: Query<
+        (&ChildOf, Option<&RigidMesh>, &mut Transform),
+        Or<(With<VoxelEntity>, With<RigMesh>, With<RigidMesh>)>,
+    >,
+) {
+    for (parent, mesh, mut pose) in &mut meshes {
+        let Ok(body) = bodies.get(parent.parent()) else {
+            continue;
+        };
+        if !sim.running && mesh.is_some() {
+            continue;
+        }
+        let mut offset = body
+            .editor
+            .flight
+            .map_or(Vec3::ZERO, |s| s.bob(sim.elapsed, 0.));
+        if let Some(mesh) = mesh {
+            if let Some(part) = body
+                .editor
+                .tree
+                .nodes
+                .get(mesh.node)
+                .and_then(|n| n.part.as_ref())
+            {
+                offset += body.editor.tree.local_pose(mesh.node).translation;
+                if let Some(state) = part.flight {
+                    offset += state.bob(sim.elapsed, mesh.node as f32);
+                }
+            } else {
+                continue;
+            }
+        }
+        if !sim.running && mesh.is_none() {
+            offset = Vec3::ZERO;
+        }
+        if pose.translation != offset {
+            pose.translation = offset;
+        }
+    }
+}
+
 pub(super) fn spin_rotors(
     play: Res<play::Session>,
     mut rotors: Query<(&ChildOf, &Rotor, &mut Transform)>,
@@ -720,6 +765,7 @@ pub(super) fn rigid_meshes(
     assets: Res<AssetServer>,
     maps: Res<fittings::Maps>,
 ) {
+    let _time = aether_sandbox::profile::scope("mesh.entities");
     let style = DebugState {
         samples: false,
         ..*debug
@@ -786,7 +832,25 @@ pub(super) fn rigid_meshes(
     }
 }
 
-pub fn render(
+#[derive(Default)]
+pub(super) struct Rest {
+    quiet: f32,
+    pose: Transform,
+    revision: u64,
+    gravity: f32,
+    collide: bool,
+    count: usize,
+}
+#[derive(Default)]
+pub(super) struct RestingParts {
+    parts: HashMap<(Entity, usize), Rest>,
+    previous: f32,
+}
+
+pub(super) fn render(
+    mut rest: Local<RestingParts>,
+    player: Query<&Transform, (With<aether_sandbox::FirstPersonPlayer>, Without<Body>)>,
+    water: Res<water::Water>,
     play: Res<play::Session>,
     debug: Res<DebugState>,
     mut commands: Commands,
@@ -806,10 +870,40 @@ pub fn render(
         0.
     };
     sim.elapsed += dt;
+    let now = time.elapsed_secs();
+    let water_changed = water.is_changed()
+        || water
+            .arrival
+            .values()
+            .any(|&at| at > rest.previous && at <= now);
+    rest.previous = now;
+    let eye = player.single().ok().map(|t| t.translation);
+    if dt <= 0. {
+        rest.parts.clear();
+    }
+    rest.parts.retain(|(id, i), _| {
+        bodies.get(*id).is_ok_and(|(_, b, _)| {
+            b.editor
+                .tree
+                .nodes
+                .get(*i)
+                .is_some_and(|n| n.part.is_some())
+        })
+    });
     let wind =
         Vec3::new(-1., 0., 0.35).normalize() * sim.wind * (1. + 0.22 * (sim.elapsed * 1.7).sin());
     let visible = |id| id == sel.ship || scenes.island;
+    let island = if scenes.island {
+        bodies.get(sel.island).ok().map(|(_, _, t)| *t)
+    } else {
+        None
+    };
     for flexible in [false, true] {
+        let _time = aether_sandbox::profile::scope(if flexible {
+            "physics.flexible"
+        } else {
+            "physics.rigid"
+        });
         if flexible {
             let mut rigs = bodies
                 .iter_mut()
@@ -854,8 +948,55 @@ pub fn render(
                     solid: &solid,
                 };
                 let part = t.nodes[i].part.as_mut().unwrap();
-                if play.running && part.flight.is_some() {
-                    continue;
+                if !flexible {
+                    let key = (id, i);
+                    if !part.dynamic || dt <= 0. || (play.running && part.flight.is_some()) {
+                        rest.parts.remove(&key);
+                        continue;
+                    }
+                    let pose = *tr * frame * part.pose;
+                    let previous = rest.parts.entry(key).or_default();
+                    let stable = previous
+                        .pose
+                        .translation
+                        .abs_diff_eq(pose.translation, 0.001)
+                        && previous.pose.rotation.abs_diff_eq(pose.rotation, 0.0001)
+                        && previous.gravity == sim.gravity
+                        && previous.revision == world.revision
+                        && previous.collide == solid[i]
+                        && previous.count == part.voxels.len()
+                        && !water_changed;
+                    let quiet = if stable
+                        && part.velocity.length_squared() < 0.0025
+                        && part.momentum.length_squared() < 0.0025
+                    {
+                        previous.quiet + dt
+                    } else {
+                        0.
+                    };
+                    *previous = Rest {
+                        quiet,
+                        pose,
+                        revision: world.revision,
+                        gravity: sim.gravity,
+                        collide: solid[i],
+                        count: part.voxels.len(),
+                    };
+                    if quiet >= 0.6 {
+                        part.velocity = Vec3::ZERO;
+                        part.momentum = Vec3::ZERO;
+                        continue;
+                    }
+                    if stable
+                        && play.running
+                        && eye.is_some_and(|p| {
+                            p.distance(pose.translation) > 120. * aether_voxels::BLOCKS_PER_METRE
+                        })
+                        && part.velocity == Vec3::ZERO
+                        && part.momentum == Vec3::ZERO
+                    {
+                        continue;
+                    }
                 }
                 // Preview the same unpiloted controller in the Dynamic menu.
                 if !play.running
@@ -877,6 +1018,9 @@ pub fn render(
                             tr.rotation * part.velocity / aether_voxels::BLOCKS_PER_METRE;
                         let inv = tr.compute_affine().inverse();
                         state.hover(
+                            (id == sel.island).then_some(&*water),
+                            tr.rotation,
+                            time.elapsed_secs(),
                             &cells,
                             &world.blocks,
                             inv,
@@ -904,6 +1048,45 @@ pub fn render(
                         continue;
                     }
                 }
+                if dt > 0.
+                    && part.dynamic
+                    && let Some(island) = island
+                {
+                    let pose = frame * part.pose;
+                    let local = island.compute_affine().inverse()
+                        * tr.compute_affine()
+                        * pose.compute_affine();
+                    let sample = |q| {
+                        island.rotation
+                            * water.current(
+                                local.transform_point3(q).round().as_ivec3(),
+                                time.elapsed_secs(),
+                            )
+                            * aether_voxels::BLOCKS_PER_METRE
+                    };
+                    if part.sheet.is_some() {
+                        for node in &mut part.graph.nodes {
+                            if !node.is_fixed() {
+                                let flow = sample(node.position);
+                                if flow != Vec3::ZERO {
+                                    let v = pose.rotation.inverse() * tr.rotation.inverse() * flow;
+                                    node.previous_position +=
+                                        (node.position - v * dt - node.previous_position)
+                                            * (4. * dt);
+                                }
+                            }
+                        }
+                    } else if !part.voxels.is_empty() {
+                        let mut force = Vec3::ZERO;
+                        for (p, _) in &part.voxels {
+                            let flow = sample(p.as_vec3());
+                            if flow != Vec3::ZERO {
+                                force += tr.rotation.inverse() * flow - part.velocity;
+                            }
+                        }
+                        part.velocity += force * (5. * dt / part.voxels.len() as f32);
+                    }
+                }
                 part.simulate(
                     frame,
                     tr.rotation.inverse()
@@ -917,6 +1100,7 @@ pub fn render(
             }
         }
     }
+    let _scope = aether_sandbox::profile::scope("mesh.rig");
     for (id, body, _) in &bodies {
         let t = &body.editor.tree;
         let mut cloth = SurfaceBatch::default();

@@ -19,6 +19,12 @@ pub struct State {
     wheel_angle: [f32; 2],
     altitude: Option<f32>,
     remainder: f32,
+    quiet: f32,
+    pub sleeping: bool,
+    rest_pose: Transform,
+    pub distant: bool,
+    grounded: bool,
+    sway: f32,
 }
 impl Default for State {
     fn default() -> Self {
@@ -31,6 +37,12 @@ impl Default for State {
             wheel_angle: [0.; 2],
             altitude: None,
             remainder: 0.,
+            quiet: 0.,
+            sleeping: false,
+            rest_pose: Transform::IDENTITY,
+            distant: false,
+            grounded: false,
+            sway: 0.,
         }
     }
 }
@@ -41,6 +53,7 @@ pub struct Bus {
     center: Vec3,
     pub lift: f32,
     thrust: [f32; 4],
+    radius: f32,
 }
 impl Bus {
     pub fn inspect(cells: &Cells) -> Self {
@@ -69,6 +82,12 @@ impl Bus {
             center: center / mass.max(0.01),
             lift,
             thrust,
+            radius: cells
+                .keys()
+                .map(|p| p.as_vec3().length_squared())
+                .fold(0., f32::max)
+                .sqrt()
+                + 1.,
         }
     }
     pub fn station(&self) -> Option<Machine> {
@@ -111,6 +130,7 @@ pub fn scan(
     >,
 ) {
     for (id, g, state) in &changed {
+        let _scope = crate::profile::scope("vehicles.scan");
         let bus = Bus::inspect(&g.cells);
         if bus.devices.is_empty() && state.is_none() {
             continue;
@@ -128,12 +148,23 @@ struct Demand {
     climb: f32,
     boost: bool,
     stop: bool,
+    on_ground: bool,
     traction: f32,
     grip: [f32; 2],
     buoyancy: f32,
+    drift: Vec3,
 }
 impl Demand {
-    fn support(&mut self, bus: &Bus, hull: &Cells, cells: &Cells, relative: bevy::math::Affine3A) {
+    fn support(
+        &mut self,
+        bus: &Bus,
+        hull: &Cells,
+        cells: &Cells,
+        relative: bevy::math::Affine3A,
+        water: Option<&aether_voxels::water::Water>,
+        rotation: Quat,
+        now: f32,
+    ) {
         let at = |p: Vec3| cells.get(&relative.transform_point3(p).round().as_ivec3());
         for wheel in bus.devices.iter().filter(|m| m.kind == Kind::Wheel) {
             let hub = wheel.base + wheel.face.cross(IVec3::Y);
@@ -147,16 +178,23 @@ impl Demand {
             for p in hull.keys() {
                 let q = relative.transform_point3(p.as_vec3());
                 let cell = (q - 0.5 * Vec3::Y).round().as_ivec3();
-                if cells.get(&cell).is_some_and(aether_voxels::water::liquid) {
-                    let fraction = if cells
-                        .get(&(cell + IVec3::Y))
-                        .is_some_and(aether_voxels::water::liquid)
-                    {
-                        1.
-                    } else {
-                        (cell.y as f32 + 1. - q.y).clamp(0., 1.)
-                    };
-                    self.buoyancy += fraction * 2.7 / bus.mass;
+                if !self.on_ground && (bus.lift > 0. || self.buoyancy > 0.) {
+                    self.on_ground = cells
+                        .get(&(q - 0.55 * Vec3::Y).round().as_ivec3())
+                        .is_some_and(|b| !aether_voxels::water::liquid(b));
+                }
+                let height = if cells.get(&cell).is_some_and(aether_voxels::water::liquid) {
+                    1.
+                } else {
+                    water.map_or(0., |w| w.fill(cell, now))
+                };
+                if height > 0. {
+                    let fraction = (cell.y as f32 + height - q.y).clamp(0., 1.);
+                    let displaced = fraction * 2.7 / bus.mass;
+                    self.buoyancy += displaced;
+                    if let Some(w) = water {
+                        self.drift += rotation * w.current(cell, now) * displaced;
+                    }
                 }
             }
         }
@@ -177,16 +215,68 @@ impl Demand {
     }
 }
 impl State {
+    // Render-space motion only. Never feed this back into collision or ropes.
+    pub fn bob(&self, t: f32, seed: f32) -> Vec3 {
+        let a = t * 1.41 + seed;
+        let b = t * 2.37 - seed;
+        self.sway
+            * Vec3::new(
+                0.023 * b.sin(),
+                0.085 * a.sin() + 0.031 * b.cos(),
+                0.022 * (a * 0.71).sin(),
+            )
+    }
+    fn settle(&mut self, bus: &Bus, demand: &Demand, dt: f32, piloted: bool) {
+        let afloat = demand.buoyancy > 0.;
+        let flying = bus.lift >= bus.mass;
+        let grounded = self.grounded || demand.on_ground || demand.traction > 0.;
+        let goal = if grounded {
+            0.
+        } else if afloat {
+            1.
+        } else if flying {
+            0.62
+        } else {
+            0.
+        };
+        self.sway += (goal - self.sway) * (dt * 5.).min(1.);
+        if !piloted
+            && (grounded || afloat || flying)
+            && self.velocity.length_squared() < 0.015 * 0.015
+            && self.yaw_rate.abs() < 0.005
+            && demand.drift.length_squared() < 0.0001
+        {
+            self.quiet += dt;
+        } else {
+            self.quiet = 0.;
+        }
+        self.sleeping = self.quiet >= 0.6;
+        if self.sleeping {
+            self.velocity = Vec3::ZERO;
+            self.yaw_rate = 0.;
+            self.remainder = 0.;
+        }
+    }
+
     // The new centre of mass needs its own altitude reference.
     pub fn detached(self) -> Self {
         Self {
             altitude: None,
             remainder: 0.,
+            quiet: 0.,
+            sleeping: false,
+            rest_pose: Transform::IDENTITY,
+            distant: false,
+            grounded: false,
+            sway: 0.,
             ..self
         }
     }
     pub fn hover(
         &mut self,
+        water: Option<&aether_voxels::water::Water>,
+        rotation: Quat,
+        now: f32,
         hull: &Cells,
         ground: &Cells,
         inv: bevy::math::Affine3A,
@@ -197,8 +287,17 @@ impl State {
         blocked: impl Fn(Transform) -> bool,
     ) {
         let mut demand = Demand::default();
-        demand.support(bus, hull, ground, inv * pose.compute_affine());
+        demand.support(
+            bus,
+            hull,
+            ground,
+            inv * pose.compute_affine(),
+            water,
+            rotation,
+            now,
+        );
         self.advance(pose, bus, &demand, gravity, dt, blocked);
+        self.settle(bus, &demand, dt, false);
     }
     fn advance(
         &mut self,
@@ -224,6 +323,7 @@ impl State {
         gravity: f32,
         blocked: &impl Fn(Transform) -> bool,
     ) {
+        self.grounded = false;
         let pivot = pose.transform_point(bus.center);
         let yaw = pose.rotation.to_euler(EulerRot::YXZ).0;
         let power = (bus.lift / bus.mass).min(1.);
@@ -288,7 +388,9 @@ impl State {
                 (self.wheel_angle[i] + speed_now * B * H / 1.5) % std::f32::consts::TAU;
         }
         if d.buoyancy > 0. {
-            force -= bus.mass * self.velocity.with_y(0.) * 0.65;
+            let flow = d.drift / d.buoyancy;
+            force += bus.mass * (flow - self.velocity).with_y(0.) * 0.65;
+            force.y += bus.mass * flow.y * 5.;
             force.y += bus.mass * (gravity * d.buoyancy - self.velocity.y * 5.);
         }
         let height = pivot.y / B;
@@ -315,6 +417,7 @@ impl State {
                 continue;
             }
             if blocked(next) {
+                self.grounded |= i == 1 && self.velocity.y < 0.;
                 self.velocity[i] = 0.;
                 if i == 1 {
                     self.altitude = None;
@@ -329,7 +432,16 @@ impl State {
 fn station_point(m: Machine) -> Vec3 {
     m.base.as_vec3() + Vec3::Y * 3.
 }
+#[derive(Default)]
+pub struct Neighborhood {
+    poses: std::collections::HashMap<Entity, Transform>,
+    gravity: Option<f32>,
+    last_time: f32,
+}
 pub fn update(
+    mut neighborhood: Local<Neighborhood>,
+    changed: Query<(), Or<(Changed<Grid>, Changed<aether_voxels::water::Field>)>>,
+    fields: Query<&aether_voxels::water::Field>,
     carried: Query<&CarriedBy>,
     mut b: ResMut<Build>,
     time: Res<Time>,
@@ -353,6 +465,7 @@ pub fn update(
         Without<FirstPersonPlayer>,
     >,
 ) {
+    let _time = crate::profile::scope("physics.vehicles");
     let (eye, ctrl, motion) = &mut *player;
     let nearest = grids
         .iter()
@@ -423,6 +536,50 @@ pub fn update(
     if b.pilot.station.is_some() && keys.just_pressed(KeyCode::KeyV) {
         b.pilot.chase = !b.pilot.chase;
     }
+    let now = time.elapsed_secs();
+    let mut disturbances = Vec::new();
+    let gravity_changed = neighborhood.gravity.replace(b.gravity) != Some(b.gravity);
+
+    let mut current = std::collections::HashMap::new();
+    for (id, g, pose, bus, _) in grids.iter() {
+        current.insert(id, *pose);
+
+        if changed.contains(id) || neighborhood.poses.get(&id) != Some(pose) {
+            let radius = bus.map_or_else(
+                || {
+                    if g.cells.len() > 50000 {
+                        f32::INFINITY
+                    } else {
+                        g.cells
+                            .keys()
+                            .map(|p| p.as_vec3().length_squared())
+                            .fold(0., f32::max)
+                            .sqrt()
+                            + 1.
+                    }
+                },
+                |b| b.radius,
+            );
+            let owner = (!changed.contains(id)).then_some(id);
+            disturbances.push((owner, pose.translation, radius));
+            if let Some(old) = neighborhood.poses.get(&id) {
+                disturbances.push((owner, old.translation, radius));
+            }
+        }
+        if let Ok(field) = fields.get(id) {
+            for (&p, &at) in &field.arrival {
+                if at > neighborhood.last_time && at <= now {
+                    disturbances.push((None, pose.transform_point(p.as_vec3()), 1.));
+                }
+            }
+        }
+    }
+    let removed = neighborhood
+        .poses
+        .keys()
+        .any(|id| !current.contains_key(id));
+    neighborhood.poses = current;
+    neighborhood.last_time = now;
     let mut updates = vec![];
     for (id, g, tr, bus, state) in grids.iter() {
         let (Some(bus), Some(state)) = (bus, state) else {
@@ -434,6 +591,38 @@ pub fn update(
         let mut state = *state;
         let mut pose = *tr;
         let pilot = b.pilot.station.filter(|(e, _)| *e == id);
+        let disturbed = gravity_changed
+            || removed
+            || disturbances.iter().any(|(owner, p, r)| {
+                (*owner != Some(id)
+                    || (state.sleeping
+                        && !pose
+                            .translation
+                            .abs_diff_eq(state.rest_pose.translation, 0.0001))
+                    || (state.sleeping
+                        && !pose.rotation.abs_diff_eq(state.rest_pose.rotation, 0.00001)))
+                    && !owner.is_some_and(|other| carried.get(other).is_ok_and(|c| c.0 == id))
+                    && pose.translation.distance_squared(*p) < (bus.radius + r + 4.).powi(2)
+            });
+        let far = pose.translation.distance(eye.translation) > bus.radius + 120. * B;
+        let suspend = far && pilot.is_none() && !disturbed;
+        if suspend {
+            if !state.distant {
+                state.distant = true;
+                updates.push((id, pose, state));
+            }
+            continue;
+        }
+        let disturbed = disturbed || state.distant;
+        state.distant = false;
+        if pilot.is_none() && !disturbed && state.sleeping && state.velocity.length_squared() < 1e-8
+        {
+            continue;
+        }
+        if state.sleeping || pilot.is_some() {
+            state.quiet = 0.;
+            state.sleeping = false;
+        }
         let mut demand = Demand::default();
         if let Some((_, station)) = pilot
             && b.active
@@ -450,18 +639,40 @@ pub fn update(
         }
         let obstacles: Vec<_> = grids
             .iter()
-            .filter(|(other, ..)| {
-                *other != id && !carried.get(*other).is_ok_and(|parent| parent.0 == id)
+            .filter(|(other, _, t, other_bus, ..)| {
+                other_bus.is_none_or(|o| {
+                    pose.translation.distance_squared(t.translation)
+                        < (o.radius + bus.radius + 14.).powi(2)
+                }) && *other != id
+                    && !carried.get(*other).is_ok_and(|parent| parent.0 == id)
             })
-            .map(|(_, other, t, _, _)| (&other.cells, t.compute_affine().inverse()))
+            .map(|(other_id, other, t, _, _)| {
+                (
+                    &other.cells,
+                    t.compute_affine().inverse(),
+                    fields.get(other_id).ok().map(|f| f.0.as_ref()),
+                    t.rotation,
+                )
+            })
             .collect();
         // Sample contacts in each other grid's frame. Only submerged cells displace water.
-        for (cells, inv) in &obstacles {
+        let support_scope = crate::profile::scope("vehicles.support");
+        for (cells, inv, water, rotation) in &obstacles {
             let relative = *inv * pose.compute_affine();
-            demand.support(bus, &g.cells, cells, relative);
+            demand.support(
+                bus,
+                &g.cells,
+                cells,
+                relative,
+                *water,
+                *rotation,
+                time.elapsed_secs(),
+            );
         }
+        drop(support_scope);
+        let step_scope = crate::profile::scope("vehicles.step");
         let blocked = |candidate: Transform| {
-            obstacles.iter().any(|(cells, inv)| {
+            obstacles.iter().any(|(cells, inv, ..)| {
                 let relative = *inv * candidate.compute_affine();
                 g.cells.keys().any(|p| {
                     cells
@@ -478,6 +689,11 @@ pub fn update(
             time.delta_secs(),
             blocked,
         );
+        drop(step_scope);
+        state.settle(bus, &demand, time.delta_secs(), pilot.is_some());
+        if state.sleeping {
+            state.rest_pose = pose;
+        }
         if let Some((_, station)) = pilot {
             let f = (pose.rotation * station.face.as_vec3())
                 .with_y(0.)
@@ -536,7 +752,9 @@ pub fn update(
     }
     for (id, pose, state) in updates {
         let (_, _, mut tr, _, s) = grids.get_mut(id).unwrap();
-        *tr = pose;
+        if *tr != pose {
+            *tr = pose;
+        }
         *s.unwrap() = state;
     }
 }
@@ -595,8 +813,132 @@ mod tests {
         }
     }
     #[test]
+    fn sleeping_craft_wakes_on_proximity_edits_and_incoming_water() {
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default())
+            .init_resource::<Build>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_systems(Update, (scan, update).chain());
+        let ship = app
+            .world_mut()
+            .spawn(Grid {
+                cells: machines::skiff(),
+                source: IVec3::ZERO,
+            })
+            .id();
+        let other = app
+            .world_mut()
+            .spawn((
+                Grid {
+                    cells: Cells::from([(IVec3::ZERO, Stone.into())]),
+                    source: IVec3::ZERO,
+                },
+                Fixed,
+                Transform::from_xyz(0., -50., 0.),
+            ))
+            .id();
+        let player = app
+            .world_mut()
+            .spawn((
+                FirstPersonPlayer::default(),
+                movement::Motion::default(),
+                Transform::from_xyz(0., 10., 0.),
+            ))
+            .id();
+        let tick = |app: &mut App, n| {
+            for _ in 0..n {
+                app.world_mut()
+                    .resource_mut::<Time>()
+                    .advance_by(std::time::Duration::from_secs_f32(1. / 60.));
+                app.update();
+            }
+        };
+        let state = |app: &App| *app.world().get::<State>(ship).unwrap();
+        tick(&mut app, 55);
+        assert!(state(&app).sleeping);
+        assert_ne!(state(&app).bob(1., 0.), state(&app).bob(2., 0.));
+        app.world_mut()
+            .get_mut::<Transform>(other)
+            .unwrap()
+            .translation
+            .y = -8.;
+        tick(&mut app, 1);
+        assert!(!state(&app).sleeping);
+        tick(&mut app, 50);
+        assert!(state(&app).sleeping);
+        app.world_mut()
+            .get_mut::<Grid>(other)
+            .unwrap()
+            .cells
+            .insert(IVec3::X, Stone.into());
+        tick(&mut app, 1);
+        assert!(!state(&app).sleeping);
+        let mut field = aether_voxels::water::Water::default();
+        field.arrival.insert(
+            IVec3::Y * 8,
+            app.world().resource::<Time>().elapsed_secs() + 1.,
+        );
+        app.world_mut()
+            .entity_mut(other)
+            .insert(aether_voxels::water::Field(field.into()));
+        tick(&mut app, 55);
+        assert!(state(&app).sleeping);
+        tick(&mut app, 7);
+        assert!(!state(&app).sleeping);
+        app.world_mut()
+            .get_mut::<Transform>(player)
+            .unwrap()
+            .translation
+            .x = 800.;
+        tick(&mut app, 2);
+        assert!(state(&app).distant);
+        app.world_mut()
+            .get_mut::<Transform>(player)
+            .unwrap()
+            .translation
+            .x = 0.;
+        tick(&mut app, 1);
+        assert!(!state(&app).distant);
+    }
+    #[test]
+    fn generated_flow_pushes_hull_only_after_arrival() {
+        let hull = Cells::from([(IVec3::X, WoodenPlank.into())]);
+        let bus = Bus::inspect(&hull);
+        let cells = Cells::from([(IVec3::ZERO, Water.into()), (IVec3::NEG_Y, Stone.into())]);
+        let mut water = aether_voxels::water::Water::default();
+        water.solve(&cells, |_| 1, |p| p.abs().max_element() < 4, 0.);
+        let mut demand = Demand::default();
+        for now in [0., 1.] {
+            demand.support(
+                &bus,
+                &hull,
+                &cells,
+                bevy::math::Affine3A::from_translation(Vec3::Y * 0.1),
+                Some(&water),
+                Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                now,
+            );
+            if now == 0. {
+                assert_eq!(demand.buoyancy, 0.);
+            }
+        }
+        assert!(demand.buoyancy > 0. && demand.drift.z < 0.);
+    }
+    #[test]
     fn berth_has_clearance_for_takeoff() {
         let island = aether_voxels::harbor::island().0;
+        let mut water = aether_voxels::water::Water::default();
+        water.solve(&island.blocks, |_| 1, aether_voxels::harbor::inside, 0.);
+        assert_eq!(
+            water.current(machines::LAKE.as_ivec3().with_y(19), 10.),
+            Vec3::ZERO
+        );
+        assert!(
+            water
+                .currents
+                .iter()
+                .any(|(p, v)| p.z > -78 && p.z < 0 && p.x.abs() < 25 && v.z > 0.5)
+        );
         let ship = aether_voxels::harbor::cloudrunner().0;
         let to_ship = aether_voxels::harbor::transform();
         let to_island = to_ship.compute_affine().inverse();
@@ -780,7 +1122,29 @@ fn harbor_vehicles_move_on_their_own_support() {
                 .collect::<Vec<_>>()
         );
     }
-    assert_eq!(bus.devices.len(), 29);
+    assert_eq!(bus.devices.len(), 33);
+    for sign in [-1, 1] {
+        assert_eq!(
+            bus.devices
+                .iter()
+                .filter(|m| m.kind == Kind::Propeller && m.face == IVec3::Z * sign)
+                .count(),
+            2
+        );
+        let mut state = State {
+            velocity: Vec3::Z * sign as f32,
+            ..default()
+        };
+        state.advance(
+            &mut Transform::IDENTITY.clone(),
+            &bus,
+            &Demand::default(),
+            9.81,
+            0.1,
+            |_| false,
+        );
+        assert!(state.velocity.z.abs() < 0.95);
+    }
     assert!(bus.mass < bus.lift, "{} vs {}", bus.mass, bus.lift);
     for (cells, water) in [(machines::rover(), false), (machines::launch(), true)] {
         let bus = Bus::inspect(&cells);

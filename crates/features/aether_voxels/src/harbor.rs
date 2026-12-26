@@ -823,6 +823,13 @@ pub fn cloudrunner() -> (VoxelWorld<Block>, Layout) {
             put(x, 22, k, Brass, deck);
         }
     }
+    // Outboard mounts keep the lateral rotors clear of rails and lift engines.
+    for s in [-1, 1] {
+        for x in [-10, 10] {
+            put(x, 19, s * 15, ReinforcedWood, deck);
+            put(x, 20, s * 14, Brass, deck);
+        }
+    }
     let mut install = |kind: Kind, x, z, face, name: &str| {
         let id = t.add(0, name, false);
         for (p, b) in kind.footprint(IVec3::new(x, 20, z), face) {
@@ -834,6 +841,9 @@ pub fn cloudrunner() -> (VoxelWorld<Block>, Layout) {
     for s in [-1, 1] {
         for x in [-22, -17, -12, -7, -2, 3, 8, 13, 18, 23] {
             install(Kind::Gravity, x, s * 10, IVec3::X, "Lift engine");
+        }
+        for x in [-10, 10] {
+            install(Kind::Propeller, x, s * 15, IVec3::Z * -s, "Lateral engine");
         }
         for x in [-15, -4, 5, 15] {
             install(

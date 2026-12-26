@@ -51,6 +51,7 @@ pub struct Tree {
     pub hull_mass: Option<rig::rigid::Mass>,
     pub mass_revision: Option<u64>,
     revision: Option<u64>,
+    pub edits: Option<(u64, Vec<Change>)>,
 }
 impl Tree {
     pub fn new(name: &str, base: &str) -> Self {
@@ -117,16 +118,6 @@ impl Tree {
     pub fn clear(&mut self) {
         self.picked.clear();
         self.anchor = None;
-    }
-    pub fn include_flow(&mut self, p: IVec3, owner: usize, revision: u64) {
-        if self.revision != Some(revision) {
-            return;
-        }
-        let mut current = Some(owner);
-        while let Some(i) = current {
-            self.nodes[i].bounds.add(p);
-            current = self.nodes[i].parent;
-        }
     }
     pub fn refresh(&mut self, w: &VoxelWorld) {
         if self.revision == Some(w.revision) {
@@ -219,6 +210,8 @@ pub struct Change {
     pub after: Option<(Block, usize)>,
 }
 pub fn apply(w: &mut VoxelWorld, t: &mut Tree, changes: &[Change], forward: bool) {
+    // A renderer that missed a revision must rebuild from the authoritative grid.
+    t.edits = Some((w.revision + 1, changes.to_vec()));
     for c in changes {
         if let Some((b, i)) = if forward { c.after } else { c.before } {
             w.blocks.insert(c.pos, b);
@@ -390,7 +383,6 @@ mod tests {
                 cell: IVec3::ZERO,
                 normal: IVec3::X,
             },
-            false,
             false,
             false,
         );

@@ -41,6 +41,7 @@ pub fn configure(app: &mut App) {
     })
     .add_plugins(bevy_egui::EguiPlugin::default())
     .add_plugins(aether_voxels::wind::WindPlugin)
+    .add_plugins(aether_voxels::water::TilePlugin)
     .add_systems(
         PreUpdate,
         |sim: Res<rig::Simulation>, mut wind: ResMut<aether_voxels::wind::Wind>| {
@@ -57,6 +58,7 @@ pub fn configure(app: &mut App) {
             .after(bevy_egui::EguiPreUpdateSet::ProcessInput)
             .before(bevy_egui::EguiPreUpdateSet::BeginPass),
     )
+    .add_plugins(aether_sandbox::profile::Diagnostics)
     .init_resource::<play::Session>()
     .init_resource::<aether_sandbox::Build>()
     .add_systems(Startup, play::markers)
@@ -116,6 +118,8 @@ pub fn configure(app: &mut App) {
             rig::render,
             rig::rigid_meshes,
             rig::spin_rotors,
+            rig::bob,
+            studio::profile_scene,
         )
             .chain(),
     );
@@ -775,6 +779,7 @@ fn update_hover(
     mut bodies: Query<(Entity, &mut Body, &Transform), Without<HoverGhost>>,
     mut ghost: Query<(&mut Transform, &mut Visibility), With<HoverGhost>>,
 ) {
+    let _time = aether_sandbox::profile::scope("editor.pick");
     let Ok(window) = windows.single() else { return };
     let Ok((camera, cam)) = cameras.single() else {
         return;
@@ -941,7 +946,6 @@ fn update_hover(
 }
 
 fn edit_voxels(
-    water: Res<water::Water>,
     mut studio: ResMut<studio::Studio>,
     time: Res<Time<Real>>,
     buttons: Res<ButtonInput<MouseButton>>,
@@ -951,6 +955,7 @@ fn edit_voxels(
     poses: Query<&Transform, With<Body>>,
     mut status: ResMut<BlueprintStatus>,
 ) {
+    let _time = aether_sandbox::profile::scope("editor.edit");
     if buttons.just_released(MouseButton::Left)
         && studio.can_deselect
         && selection.hovered.is_none()
@@ -992,7 +997,6 @@ fn edit_voxels(
                     editor.hover.unwrap(),
                     false,
                     true,
-                    false,
                 );
                 return;
             }
@@ -1134,7 +1138,7 @@ fn edit_voxels(
                 status.0 = "Water belongs to the simulation grid".into();
                 return;
             }
-            apply_click(&mut local, editor, hit, rotate, removing, false);
+            apply_click(&mut local, editor, hit, rotate, removing);
         }
         return;
     }
@@ -1157,8 +1161,7 @@ fn edit_voxels(
         status.0 = "Island boundary reached".into();
         return;
     }
-    let derived = id == selection.island && water.flows.contains_key(&(hit.cell + hit.normal));
-    apply_click(world, editor, hit, rotate, removing, derived);
+    apply_click(world, editor, hit, rotate, removing);
 }
 
 fn apply_click(
@@ -1167,7 +1170,6 @@ fn apply_click(
     hit: Hit,
     rotate: bool,
     removing: bool,
-    derived: bool,
 ) {
     let Some(&source) = world.blocks.get(&hit.cell) else {
         return;
@@ -1206,11 +1208,7 @@ fn apply_click(
         }
         (
             target,
-            // Generated flow is recreated by the solver on undo. Restoring it
-            // as an authored block would turn a temporary stream into a spring.
-            displaced
-                .filter(|_| !derived)
-                .map(|&b| (b, editor.tree.owner(target))),
+            displaced.map(|&b| (b, editor.tree.owner(target))),
             Some((
                 Block {
                     kind: editor.material,
@@ -1243,6 +1241,7 @@ fn sync_voxel_scene(
     if *last_render == Some((world.revision, *debug)) {
         return;
     }
+    let _scope = aether_sandbox::profile::scope("mesh.ship");
     for entity in &entities {
         commands.entity(entity).despawn();
     }
@@ -1637,7 +1636,7 @@ mod tests {
             normal: IVec3::Z,
         };
         for axis in [GrainAxis::Y, GrainAxis::Z, GrainAxis::X] {
-            apply_click(&mut world, &mut editor, hit, true, false, false);
+            apply_click(&mut world, &mut editor, hit, true, false);
             assert_eq!(world.blocks.len(), 1);
             assert_eq!(
                 world.blocks[&hit.cell],
@@ -1646,7 +1645,7 @@ mod tests {
                     axis
                 }
             );
-            apply_click(&mut world, &mut editor, hit, false, false, false);
+            apply_click(&mut world, &mut editor, hit, false, false);
             assert_eq!(
                 world.blocks[&IVec3::Z],
                 Block {
@@ -1709,7 +1708,6 @@ mod tests {
             },
             false,
             true,
-            false,
         );
         undo(&mut world, &mut editor);
         assert_eq!(world.blocks, original);

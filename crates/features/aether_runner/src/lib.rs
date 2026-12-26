@@ -42,6 +42,7 @@ pub struct RunnerPlugin;
 impl Plugin for RunnerPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(aether_voxels::wind::WindPlugin)
+            .add_plugins(aether_voxels::water::TilePlugin)
             .add_systems(
                 PostUpdate,
                 aether_voxels::filtering::filter_voxel_textures
